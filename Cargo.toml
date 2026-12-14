@@ -10,6 +10,17 @@ serde = "1.0.229"
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 shlex = "2.0.1"
 thiserror = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "signal", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+
+[[bin]]
+name = "storage-engine-rs"
+path = "src/main.rs"
+
+[[bin]]
+name = "se-server"
+path = "src/bin/se-server.rs"
 
 [lints.clippy]
 pedantic = { level = "deny", priority = -1 }

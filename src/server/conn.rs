@@ -1,0 +1,303 @@
+//! One connection: frame reading and writing, the handshake and the request
+//! loop (ADR 0017 and ADR 0018).
+//!
+//! Cancel safety: `read_exact` is not cancel-safe, so no read is ever inside a
+//! `select!`. Deadlines wrap a whole frame read with `timeout`, and the
+//! connection is closed when one expires.
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tracing::{debug, trace};
+
+use super::config::ServerConfig;
+use crate::protocol::{
+    BodyWriter, ErrorCode, FrameHeader, HEADER_LEN, MAX_FRAME_BODY, MalformedReason, ProtocolError,
+    Request, Response, TxnState, opcode,
+};
+
+/// The only protocol version this server speaks.
+const PROTOCOL_VERSION: u16 = 1;
+/// The `Hello` magic.
+const MAGIC: [u8; 4] = *b"STNP";
+/// Size at which the server closes a streamed batch (used from step 7).
+const BATCH_TARGET: u32 = 1024 * 1024;
+/// Name sent in `HelloOk`.
+const SERVER_NAME: &str = concat!("storage-engine-rs/", env!("CARGO_PKG_VERSION"));
+/// A buffer that grew past this is shrunk back after the frame.
+const KEEP_BUFFER: usize = 1024 * 1024;
+
+/// Why a connection ended.
+#[derive(Debug, thiserror::Error)]
+enum ConnError {
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0} timed out")]
+    Timeout(&'static str),
+    #[error("protocol error: {0}")]
+    Protocol(#[from] ProtocolError),
+    /// An error frame was sent; the connection must now close.
+    #[error("closed after an error reply")]
+    Rejected,
+}
+
+/// The reusable buffers and socket of one connection.
+struct Conn<'a> {
+    stream: TcpStream,
+    config: &'a ServerConfig,
+    /// Holds the body of the current request.
+    read_buf: Vec<u8>,
+    /// Holds the header and body of the current reply.
+    write_buf: Vec<u8>,
+}
+
+/// Runs a connection until it ends. Errors are logged, never returned.
+pub async fn serve(stream: TcpStream, config: &ServerConfig) {
+    let mut conn = Conn {
+        stream,
+        config,
+        read_buf: Vec::new(),
+        write_buf: Vec::new(),
+    };
+    match conn.run().await {
+        Ok(()) => {}
+        Err(ConnError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            debug!("client disconnected");
+        }
+        Err(ConnError::Rejected) => debug!("closed after an error reply"),
+        Err(e) => debug!(error = %e, "connection ended"),
+    }
+    // Best effort: the peer may already be gone.
+    let _ = conn.stream.shutdown().await;
+}
+
+/// Sends `TooManyConnections` with request id 0 and closes the connection.
+pub async fn reject_busy(stream: TcpStream, config: &ServerConfig) {
+    let mut conn = Conn {
+        stream,
+        config,
+        read_buf: Vec::new(),
+        write_buf: Vec::new(),
+    };
+    let sent = conn
+        .send_error(0, ErrorCode::TooManyConnections, "too many connections")
+        .await;
+    if let Err(e) = sent {
+        debug!(error = %e, "could not send the rejection");
+    }
+    let _ = conn.stream.shutdown().await;
+}
+
+impl Conn<'_> {
+    async fn run(&mut self) -> Result<(), ConnError> {
+        self.handshake().await?;
+        loop {
+            // No deadline while idle: the frame deadline starts once the
+            // header has arrived. Step 9 adds shutdown handling here, outside
+            // any partial read.
+            let header = self.read_header().await?;
+            match timeout(self.config.frame_timeout, self.read_body(&header)).await {
+                Ok(result) => result?,
+                Err(_) => return Err(ConnError::Timeout("frame body")),
+            }
+            self.dispatch(&header).await?;
+            shrink(&mut self.read_buf);
+            shrink(&mut self.write_buf);
+        }
+    }
+
+    /// The first frame must be a valid `Hello`, all within the handshake
+    /// timeout.
+    async fn handshake(&mut self) -> Result<(), ConnError> {
+        let limit = self.config.handshake_timeout;
+        let header = match timeout(limit, self.read_frame()).await {
+            Ok(result) => result?,
+            Err(_) => return Err(ConnError::Timeout("handshake")),
+        };
+        if header.opcode != opcode::HELLO {
+            return self
+                .reject(
+                    header.request_id,
+                    ErrorCode::HandshakeRequired,
+                    "Hello must be the first frame",
+                )
+                .await;
+        }
+        let (magic, min_version, max_version) = match Request::decode(header.opcode, &self.read_buf)
+        {
+            Ok(Request::Hello {
+                magic,
+                min_version,
+                max_version,
+                ..
+            }) => (magic, min_version, max_version),
+            Ok(_) => return Err(ProtocolError::from(MalformedReason::Truncated).into()),
+            Err(e) => return self.reject_protocol(header.request_id, e).await,
+        };
+        if magic != MAGIC {
+            return self
+                .reject(header.request_id, ErrorCode::BadMagic, "bad magic")
+                .await;
+        }
+        if !(min_version..=max_version).contains(&PROTOCOL_VERSION) {
+            return self
+                .reject(
+                    header.request_id,
+                    ErrorCode::UnsupportedVersion,
+                    "protocol version 1 is not in the offered range",
+                )
+                .await;
+        }
+        let max_frame_body = u32::try_from(MAX_FRAME_BODY).unwrap_or(u32::MAX);
+        let hello_ok = Response::HelloOk {
+            version: PROTOCOL_VERSION,
+            max_frame_body,
+            batch_target: BATCH_TARGET,
+            server: SERVER_NAME,
+        };
+        self.send(header.request_id, &hello_ok).await?;
+        debug!("handshake done");
+        Ok(())
+    }
+
+    /// Answers one fully read request frame.
+    async fn dispatch(&mut self, header: &FrameHeader) -> Result<(), ConnError> {
+        let id = header.request_id;
+        let request = match Request::decode(header.opcode, &self.read_buf) {
+            Ok(request) => request,
+            // The frame was intact, so the connection stays open.
+            Err(ProtocolError::UnknownOpcode(op)) => {
+                trace!(opcode = op, "unknown opcode");
+                return self
+                    .send_error(id, ErrorCode::UnknownOpcode, "unknown opcode")
+                    .await;
+            }
+            Err(e) => return self.reject_protocol(id, e).await,
+        };
+        trace!(opcode = header.opcode, request_id = id, "request");
+        match request {
+            Request::Ping => self.send(id, &Response::Pong).await,
+            // Step 6 replaces this arm with the real statements.
+            _ => {
+                self.send_error(id, ErrorCode::Internal, "not implemented")
+                    .await
+            }
+        }
+    }
+
+    /// Reads a whole frame: header, size check, then body.
+    async fn read_frame(&mut self) -> Result<FrameHeader, ConnError> {
+        let header = self.read_header().await?;
+        // The handshake deadline wraps this whole call, so the body read has
+        // no timeout of its own here.
+        self.read_body(&header).await?;
+        Ok(header)
+    }
+
+    /// Reads and checks the 12-byte header. The size limit is checked here,
+    /// before any body buffer grows.
+    async fn read_header(&mut self) -> Result<FrameHeader, ConnError> {
+        let mut raw = [0u8; HEADER_LEN];
+        self.stream.read_exact(&mut raw).await?;
+        match FrameHeader::decode(&raw) {
+            Ok(header) => Ok(header),
+            // The header could not be trusted, so there is no request id.
+            Err(e) => self.reject_protocol(0, e).await,
+        }
+    }
+
+    /// Reads `header.body_len` bytes into the reused read buffer. The caller
+    /// sets the deadline.
+    async fn read_body(&mut self, header: &FrameHeader) -> Result<(), ConnError> {
+        let len = usize::try_from(header.body_len).map_err(|_| ProtocolError::FrameTooLarge {
+            len: header.body_len,
+            max: MAX_FRAME_BODY,
+        })?;
+        self.read_buf.clear();
+        self.read_buf.resize(len, 0);
+        self.stream.read_exact(&mut self.read_buf).await?;
+        Ok(())
+    }
+
+    /// Encodes `response` into the write buffer and writes it under the write
+    /// timeout.
+    async fn send(&mut self, request_id: u32, response: &Response<'_>) -> Result<(), ConnError> {
+        self.write_buf.clear();
+        self.write_buf.extend_from_slice(&[0u8; HEADER_LEN]);
+        let opcode = response.encode(&mut BodyWriter::new(&mut self.write_buf))?;
+        let body_len = self
+            .write_buf
+            .len()
+            .checked_sub(HEADER_LEN)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(ProtocolError::LengthOverflow)?;
+        let header = FrameHeader {
+            body_len,
+            opcode,
+            more: response.more(),
+            request_id,
+        };
+        let head = self
+            .write_buf
+            .get_mut(..HEADER_LEN)
+            .ok_or(ProtocolError::LengthOverflow)?;
+        head.copy_from_slice(&header.encode());
+        let write = async {
+            self.stream.write_all(&self.write_buf).await?;
+            self.stream.flush().await
+        };
+        match timeout(self.config.write_timeout, write).await {
+            Ok(result) => Ok(result?),
+            Err(_) => Err(ConnError::Timeout("write")),
+        }
+    }
+
+    /// Sends an `Error` frame. No transaction exists yet, so the state is
+    /// `None`. Messages are fixed text and never hold document values.
+    async fn send_error(
+        &mut self,
+        request_id: u32,
+        code: ErrorCode,
+        message: &str,
+    ) -> Result<(), ConnError> {
+        let response = Response::error(code, TxnState::None, message);
+        self.send(request_id, &response).await
+    }
+
+    /// Sends an `Error` and ends the connection.
+    async fn reject<T>(
+        &mut self,
+        request_id: u32,
+        code: ErrorCode,
+        message: &str,
+    ) -> Result<T, ConnError> {
+        self.send_error(request_id, code, message).await?;
+        Err(ConnError::Rejected)
+    }
+
+    /// Maps a codec error to its wire code, sends it and ends the connection.
+    async fn reject_protocol<T>(
+        &mut self,
+        request_id: u32,
+        error: ProtocolError,
+    ) -> Result<T, ConnError> {
+        let (code, message) = match &error {
+            ProtocolError::FrameTooLarge { .. } => (ErrorCode::FrameTooLarge, "frame too large"),
+            ProtocolError::InvalidDocument(_) => (ErrorCode::InvalidDocument, "invalid document"),
+            ProtocolError::UnknownOpcode(_) => (ErrorCode::UnknownOpcode, "unknown opcode"),
+            ProtocolError::MalformedFrame(_) | ProtocolError::LengthOverflow => {
+                (ErrorCode::MalformedFrame, "malformed frame")
+            }
+        };
+        debug!(%error, "rejecting frame");
+        self.reject(request_id, code, message).await
+    }
+}
+
+/// Gives back memory of a buffer that grew past [`KEEP_BUFFER`].
+fn shrink(buf: &mut Vec<u8>) {
+    if buf.capacity() > KEEP_BUFFER {
+        buf.clear();
+        buf.shrink_to(KEEP_BUFFER);
+    }
+}
