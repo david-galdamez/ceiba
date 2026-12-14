@@ -3,5 +3,6 @@
 pub mod catalog;
 pub mod document;
 pub mod index;
+pub mod protocol;
 pub mod query;
 pub mod storage;
