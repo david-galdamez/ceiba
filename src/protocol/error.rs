@@ -47,6 +47,10 @@ pub enum ProtocolError {
     /// A `doc` field does not parse as an ADR 0008 document.
     #[error("Invalid document: {0}")]
     InvalidDocument(#[from] DocumentError),
+    /// The opcode of a request frame is not in ADR 0018. The frame is intact,
+    /// so the server answers `UnknownOpcode` (103) and keeps the connection.
+    #[error("Unknown opcode {0:#04x}")]
+    UnknownOpcode(u8),
     /// A value is too long for its length prefix (a `str` or `strs` over
     /// `u16::MAX`, a `doc` over `u32::MAX`). Only the writer returns this.
     #[error("Value too long for its length prefix")]
