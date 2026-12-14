@@ -11,6 +11,8 @@ use tokio::time::timeout;
 use tracing::{debug, trace};
 
 use super::config::ServerConfig;
+use super::dispatch::{self, Outcome, Route};
+use super::session::{Session, StatementError};
 use crate::protocol::{
     BodyWriter, ErrorCode, FrameHeader, HEADER_LEN, MAX_FRAME_BODY, MalformedReason, ProtocolError,
     Request, Response, TxnState, opcode,
@@ -52,14 +54,14 @@ struct Conn<'a> {
 }
 
 /// Runs a connection until it ends. Errors are logged, never returned.
-pub async fn serve(stream: TcpStream, config: &ServerConfig) {
+pub async fn serve(stream: TcpStream, config: &ServerConfig, session: Session) {
     let mut conn = Conn {
         stream,
         config,
         read_buf: Vec::new(),
         write_buf: Vec::new(),
     };
-    match conn.run().await {
+    match conn.run(&session).await {
         Ok(()) => {}
         Err(ConnError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
             debug!("client disconnected");
@@ -89,7 +91,7 @@ pub async fn reject_busy(stream: TcpStream, config: &ServerConfig) {
 }
 
 impl Conn<'_> {
-    async fn run(&mut self) -> Result<(), ConnError> {
+    async fn run(&mut self, session: &Session) -> Result<(), ConnError> {
         self.handshake().await?;
         loop {
             // No deadline while idle: the frame deadline starts once the
@@ -100,7 +102,7 @@ impl Conn<'_> {
                 Ok(result) => result?,
                 Err(_) => return Err(ConnError::Timeout("frame body")),
             }
-            self.dispatch(&header).await?;
+            self.dispatch(&header, session).await?;
             shrink(&mut self.read_buf);
             shrink(&mut self.write_buf);
         }
@@ -161,7 +163,7 @@ impl Conn<'_> {
     }
 
     /// Answers one fully read request frame.
-    async fn dispatch(&mut self, header: &FrameHeader) -> Result<(), ConnError> {
+    async fn dispatch(&mut self, header: &FrameHeader, session: &Session) -> Result<(), ConnError> {
         let id = header.request_id;
         let request = match Request::decode(header.opcode, &self.read_buf) {
             Ok(request) => request,
@@ -175,13 +177,58 @@ impl Conn<'_> {
             Err(e) => return self.reject_protocol(id, e).await,
         };
         trace!(opcode = header.opcode, request_id = id, "request");
-        match request {
-            Request::Ping => self.send(id, &Response::Pong).await,
-            // Step 6 replaces this arm with the real statements.
-            _ => {
-                self.send_error(id, ErrorCode::Internal, "not implemented")
+        // The request borrows the read buffer, so only its route is kept: a
+        // statement decodes the frame again on the blocking thread.
+        match dispatch::route(&request) {
+            Route::Ping => self.send(id, &Response::Pong).await,
+            Route::Statement => self.statement(header, session).await,
+            // Step 7 streams these as `Batch` frames.
+            Route::Streaming => {
+                self.send_error(id, ErrorCode::Internal, "streaming is not implemented")
                     .await
             }
+            // Step 8 adds the transaction.
+            Route::Transaction => {
+                self.send_error(id, ErrorCode::Internal, "transactions are not implemented")
+                    .await
+            }
+            Route::Unexpected => {
+                self.send_error(id, ErrorCode::Internal, "unexpected request")
+                    .await
+            }
+        }
+    }
+
+    /// Runs a statement under the database lock and writes its reply.
+    async fn statement(
+        &mut self,
+        header: &FrameHeader,
+        session: &Session,
+    ) -> Result<(), ConnError> {
+        let id = header.request_id;
+        let result = session
+            .statement(header, &mut self.read_buf, &mut self.write_buf)
+            .await;
+        match result {
+            Ok(Outcome::Replied) => self.write_out().await,
+            Ok(Outcome::Fatal) => {
+                self.write_out().await?;
+                // The reply is sent; the server is stopping, so close.
+                Err(ConnError::Rejected)
+            }
+            Err(StatementError::LockTimeout) => {
+                self.send_error(
+                    id,
+                    ErrorCode::LockTimeout,
+                    "timed out waiting for the database lock",
+                )
+                .await
+            }
+            Err(StatementError::Panicked) => {
+                self.send_error(id, ErrorCode::Internal, "internal error")
+                    .await
+            }
+            Err(StatementError::Protocol(e)) => self.reject_protocol(id, e).await,
         }
     }
 
@@ -219,29 +266,16 @@ impl Conn<'_> {
         Ok(())
     }
 
-    /// Encodes `response` into the write buffer and writes it under the write
-    /// timeout.
+    /// Encodes `response` into the write buffer and writes it.
     async fn send(&mut self, request_id: u32, response: &Response<'_>) -> Result<(), ConnError> {
-        self.write_buf.clear();
-        self.write_buf.extend_from_slice(&[0u8; HEADER_LEN]);
+        dispatch::begin_frame(&mut self.write_buf);
         let opcode = response.encode(&mut BodyWriter::new(&mut self.write_buf))?;
-        let body_len = self
-            .write_buf
-            .len()
-            .checked_sub(HEADER_LEN)
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or(ProtocolError::LengthOverflow)?;
-        let header = FrameHeader {
-            body_len,
-            opcode,
-            more: response.more(),
-            request_id,
-        };
-        let head = self
-            .write_buf
-            .get_mut(..HEADER_LEN)
-            .ok_or(ProtocolError::LengthOverflow)?;
-        head.copy_from_slice(&header.encode());
+        dispatch::finish_frame(&mut self.write_buf, request_id, opcode, response.more())?;
+        self.write_out().await
+    }
+
+    /// Writes the frame in the write buffer under the write timeout.
+    async fn write_out(&mut self) -> Result<(), ConnError> {
         let write = async {
             self.stream.write_all(&self.write_buf).await?;
             self.stream.flush().await

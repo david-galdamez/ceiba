@@ -2,7 +2,7 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore, TryAcquireError, watch};
@@ -11,6 +11,7 @@ use tracing::{Instrument, debug, error, info, info_span, warn};
 
 use super::config::ServerConfig;
 use super::conn;
+use super::session::Session;
 use crate::catalog::Database;
 
 /// Entry point of the server.
@@ -28,13 +29,23 @@ impl Server {
         let listener = TcpListener::bind(config.listen).await?;
         let addr = listener.local_addr()?;
         let (stop_tx, stop_rx) = watch::channel(false);
-        // Step 6 hands clones of this to the connections.
+        // The sender is shared: a poisoned pager stops the server from a
+        // connection (ADR 0018).
+        let stop_tx = Arc::new(stop_tx);
         let database = Arc::new(Mutex::new(database));
-        let task = tokio::spawn(accept_loop(listener, Arc::new(config), database, stop_rx));
+        let weak = Arc::downgrade(&database);
+        let task = tokio::spawn(accept_loop(
+            listener,
+            Arc::new(config),
+            database,
+            Arc::clone(&stop_tx),
+            stop_rx,
+        ));
         info!(%addr, "listening");
         Ok(ServerHandle {
             addr,
             stop_tx,
+            database: weak,
             task,
         })
     }
@@ -44,7 +55,10 @@ impl Server {
 #[derive(Debug)]
 pub struct ServerHandle {
     addr: SocketAddr,
-    stop_tx: watch::Sender<bool>,
+    stop_tx: Arc<watch::Sender<bool>>,
+    /// Weak, so the handle never keeps the database open after the server
+    /// stopped (the accept loop owns it).
+    database: Weak<Mutex<Database>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -55,15 +69,25 @@ impl ServerHandle {
         self.addr
     }
 
+    /// The shared database, or `None` once the server has stopped. Holding
+    /// its lock blocks every statement, so tests use it to make a statement
+    /// wait. Drop the clone before [`ServerHandle::shutdown`]: the database
+    /// is closed (and checkpointed) when the last clone goes.
+    #[must_use]
+    pub fn database(&self) -> Option<Arc<Mutex<Database>>> {
+        self.database.upgrade()
+    }
+
     /// Stops accepting, closes the connections and drops the database on a
     /// blocking thread (the drop checkpoints the WAL).
     ///
     /// shortcut: connections are aborted at once. Step 9 drains them with a
     /// deadline and sends `ShuttingDown`.
     pub async fn shutdown(self) {
-        // The receiver is gone only if the loop already ended.
-        let _ = self.stop_tx.send(true);
-        if let Err(e) = self.task.await {
+        let Self { stop_tx, task, .. } = self;
+        // `send_replace` works even when the loop (the only receiver) is gone.
+        stop_tx.send_replace(true);
+        if let Err(e) = task.await {
             error!(error = %e, "accept task failed");
         }
     }
@@ -73,6 +97,7 @@ async fn accept_loop(
     listener: TcpListener,
     config: Arc<ServerConfig>,
     database: Arc<Mutex<Database>>,
+    stop_tx: Arc<watch::Sender<bool>>,
     mut stop: watch::Receiver<bool>,
 ) {
     let permits = Arc::new(Semaphore::new(config.max_connections));
@@ -93,7 +118,12 @@ async fn accept_loop(
                 };
                 next_id = next_id.wrapping_add(1);
                 let span = info_span!("conn", conn_id = next_id, %peer);
-                spawn_connection(&mut conns, &permits, &config, stream, span);
+                let session = Session::new(
+                    Arc::clone(&database),
+                    Arc::clone(&stop_tx),
+                    config.lock_wait,
+                );
+                spawn_connection(&mut conns, &permits, &config, session, stream, span);
             }
         }
     }
@@ -112,6 +142,7 @@ fn spawn_connection(
     conns: &mut JoinSet<()>,
     permits: &Arc<Semaphore>,
     config: &Arc<ServerConfig>,
+    session: Session,
     stream: TcpStream,
     span: tracing::Span,
 ) {
@@ -121,7 +152,7 @@ fn spawn_connection(
             conns.spawn(
                 async move {
                     debug!("accepted");
-                    conn::serve(stream, &config).await;
+                    conn::serve(stream, &config, session).await;
                     drop(permit);
                     debug!("closed");
                 }

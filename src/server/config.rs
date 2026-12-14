@@ -18,11 +18,14 @@ pub struct ServerConfig {
     pub frame_timeout: Duration,
     /// Time a single reply write may take before the connection is closed.
     pub write_timeout: Duration,
+    /// Time a statement waits for the database lock before it gets the
+    /// retryable `LockTimeout` (ADR 0017).
+    pub lock_wait: Duration,
 }
 
 impl ServerConfig {
     /// The defaults of ADR 0017: 128 connections, handshake 10 s, frame body
-    /// 30 s, write 30 s.
+    /// 30 s, write 30 s, lock wait 5 s.
     #[must_use]
     pub const fn new(listen: SocketAddr) -> Self {
         Self {
@@ -31,6 +34,7 @@ impl ServerConfig {
             handshake_timeout: Duration::from_secs(10),
             frame_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(30),
+            lock_wait: Duration::from_secs(5),
         }
     }
 }

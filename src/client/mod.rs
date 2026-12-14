@@ -7,12 +7,14 @@
 //! it. Streams (`Batch` frames) are read by later steps with the same helpers.
 
 mod error;
+mod statements;
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 pub use error::ClientError;
+pub use statements::WriteResult;
 
 use crate::protocol::{
     BodyWriter, FrameHeader, HEADER_LEN, MAX_FRAME_BODY, ProtocolError, Request, Response,

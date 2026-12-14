@@ -150,8 +150,9 @@ fn raw_call_returns_a_borrowed_response() -> anyhow::Result<()> {
 fn server_error_is_typed_and_the_connection_survives() -> anyhow::Result<()> {
     let server = TestServer::start()?;
     let mut client = Client::connect(server.addr()?, &short_config())?;
-    // Statements are not served until step 6: the server answers `Internal`.
-    match client.call(&Request::ListModels) {
+    // A statement the model does not satisfy is an ordinary reply: the
+    // connection stays open.
+    match client.call(&Request::DropModel { name: "missing" }) {
         Err(ClientError::Server {
             code,
             error_code,
@@ -159,8 +160,8 @@ fn server_error_is_typed_and_the_connection_survives() -> anyhow::Result<()> {
             txn_state,
             ..
         }) => {
-            ensure!(error_code == Some(ErrorCode::Internal));
-            ensure!(code == ErrorCode::Internal.to_u16());
+            ensure!(error_code == Some(ErrorCode::ModelNotFound));
+            ensure!(code == ErrorCode::ModelNotFound.to_u16());
             ensure!(!retryable);
             ensure!(txn_state == TxnState::None);
         }
