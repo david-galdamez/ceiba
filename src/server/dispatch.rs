@@ -7,10 +7,10 @@
 //! text, written into the same buffer; they never hold document values
 //! (ADR 0012).
 //!
-//! Streaming requests (`Find`, `Aggregate`, `ListModels`, `ListIndexes`) and
-//! transactions (`Begin`, `Commit`, `Abort`) are not served here. [`route`]
-//! tells the connection which path a request takes; step 7 and step 8 of
-//! phase 11 fill in those two.
+//! Streaming requests (`Find`, `Aggregate`, `ListModels`, `ListIndexes`) are
+//! served by `stream`, and transactions (`Begin`, `Commit`, `Abort`) are not
+//! served here. [`route`] tells the connection which path a request takes;
+//! step 8 of phase 11 fills in the transactions.
 
 use std::fmt::{self, Display, Write as _};
 
@@ -40,7 +40,7 @@ pub(super) enum Route {
     Ping,
     /// A statement that [`execute`] runs under the database lock.
     Statement,
-    /// A request that streams batches (step 7).
+    /// A request that streams batches (`stream`).
     Streaming,
     /// `Begin`, `Commit` or `Abort` (step 8).
     Transaction,
@@ -89,7 +89,7 @@ pub(super) enum Outcome {
 
 /// Why a statement failed. The classifiers of step 3 give the wire code.
 #[derive(Debug, thiserror::Error)]
-enum ExecError {
+pub(super) enum ExecError {
     #[error(transparent)]
     Query(#[from] QueryError),
     #[error(transparent)]
@@ -107,7 +107,7 @@ enum ExecError {
 }
 
 impl ExecError {
-    const fn code(&self) -> ErrorCode {
+    pub(super) const fn code(&self) -> ErrorCode {
         match self {
             Self::Query(e) => classify_query(e),
             Self::Catalog(e) => classify_catalog(e),
@@ -206,7 +206,7 @@ pub(super) fn execute(
 
 /// Writes an `Error` frame into `out` (cleared first). Autocommit has no
 /// transaction, so the state is `None`.
-fn write_error(
+pub(super) fn write_error(
     out: &mut Vec<u8>,
     request_id: u32,
     code: ErrorCode,
@@ -224,7 +224,7 @@ fn write_error(
 /// Appends a wire `str` whose content is the `Display` text of `text`, with
 /// no intermediate `String`. Text over [`MAX_TEXT`] bytes is cut at a
 /// character boundary.
-fn write_text(out: &mut Vec<u8>, text: &dyn Display) -> Result<(), ProtocolError> {
+pub(super) fn write_text(out: &mut Vec<u8>, text: &dyn Display) -> Result<(), ProtocolError> {
     let len_at = out.len();
     out.extend_from_slice(&[0u8; 2]);
     let start = out.len();

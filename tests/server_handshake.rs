@@ -227,10 +227,11 @@ fn unknown_opcode_keeps_the_connection() -> anyhow::Result<()> {
 }
 
 #[test]
-fn valid_statement_is_not_implemented_yet() -> anyhow::Result<()> {
+fn a_not_yet_served_opcode_is_an_error_and_keeps_the_connection() -> anyhow::Result<()> {
     let server = TestServer::start(|_| {})?;
     let mut w = server.connected()?;
-    w.send(13, &Request::ListModels)?;
+    // Step 8 serves `Begin`; until then it is an `Internal` error.
+    w.send(13, &Request::Begin)?;
     expect_error(&mut w, 13, ErrorCode::Internal)?;
     // The connection stays open.
     w.send(14, &Request::Ping)?;

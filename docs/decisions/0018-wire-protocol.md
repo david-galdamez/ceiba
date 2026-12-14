@@ -232,6 +232,11 @@ since the reader may have lost its place.
 - A streamed reply is `Batch*` followed by `Done`, or `Batch*` followed by
   `Error`. A stream that ends in `Error` has already sent some batches, and the
   client discards them.
+- A stream with no document is just `Done` with `total` 0: there is no empty
+  `Batch`. A `Batch` always holds at least one document. When a stream ends in
+  `Error`, the batches before it have `MORE` set, because the failure was not
+  known when they were sent. `Aggregate` with `explain` set is not a stream: it
+  is one `Text` frame.
 - `txn_state`: 0 none, 1 open, 2 doomed, 3 lost (the idle-timeout state of
   ADR 0017).
 - `Info` and `ListModels`/`ListIndexes` documents use the ADR 0008 format. Their

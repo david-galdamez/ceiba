@@ -271,12 +271,12 @@ fn statement_errors_carry_their_codes() -> anyhow::Result<()> {
 }
 
 #[test]
-fn streaming_and_transaction_requests_are_not_served_yet() -> anyhow::Result<()> {
+fn transaction_requests_are_not_served_yet() -> anyhow::Result<()> {
     let server = TestServer::start(|_| {})?;
     let mut c = server.client()?;
-    // Steps 7 and 8 serve these; until then they are an `Internal` error and
-    // the connection stays open.
-    for request in [Request::ListModels, Request::Begin, Request::Commit] {
+    // Step 8 serves these; until then they are an `Internal` error and the
+    // connection stays open.
+    for request in [Request::Begin, Request::Commit, Request::Abort] {
         ensure!(server_code(c.call(&request))? == ErrorCode::Internal);
     }
     c.ping()?;

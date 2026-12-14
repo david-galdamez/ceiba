@@ -9,6 +9,7 @@ mod conn;
 mod dispatch;
 mod listener;
 mod session;
+mod stream;
 
-pub use config::ServerConfig;
+pub use config::{FaultHook, ServerConfig};
 pub use listener::{Server, ServerHandle};

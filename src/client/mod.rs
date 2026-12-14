@@ -4,8 +4,9 @@
 //! [`Client::call`] sends one request and reads one reply frame into a reused
 //! buffer. The returned [`Response`] borrows that buffer, so it must be dropped
 //! before the next call; the `&mut self` receiver makes the compiler enforce
-//! it. Streams (`Batch` frames) are read by later steps with the same helpers.
+//! it. Streams (`Batch` frames) are read by a [`Cursor`] with the same helpers.
 
+mod cursor;
 mod error;
 mod statements;
 
@@ -13,6 +14,7 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+pub use cursor::Cursor;
 pub use error::ClientError;
 pub use statements::WriteResult;
 
@@ -143,7 +145,7 @@ impl Client {
     /// `Error` reply becomes [`ClientError::Server`].
     ///
     /// A request that streams (`Find`, `Aggregate`, ...) sends several frames;
-    /// this reads only the first.
+    /// this reads only the first, so use [`Client::find`] and its siblings.
     ///
     /// # Errors
     /// `RequestTooLarge` before anything is sent; `ConnectionClosed`, `Io` or

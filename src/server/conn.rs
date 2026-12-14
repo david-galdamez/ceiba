@@ -5,8 +5,11 @@
 //! `select!`. Deadlines wrap a whole frame read with `timeout`, and the
 //! connection is closed when one expires.
 
+use std::time::Duration;
+
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tracing::{debug, trace};
 
@@ -22,8 +25,8 @@ use crate::protocol::{
 const PROTOCOL_VERSION: u16 = 1;
 /// The `Hello` magic.
 const MAGIC: [u8; 4] = *b"STNP";
-/// Size at which the server closes a streamed batch (used from step 7).
-const BATCH_TARGET: u32 = 1024 * 1024;
+/// Frames the executor may have built ahead of the socket (ADR 0017).
+const STREAM_QUEUE: usize = 2;
 /// Name sent in `HelloOk`.
 const SERVER_NAME: &str = concat!("storage-engine-rs/", env!("CARGO_PKG_VERSION"));
 /// A buffer that grew past this is shrunk back after the frame.
@@ -102,6 +105,9 @@ impl Conn<'_> {
                 Ok(result) => result?,
                 Err(_) => return Err(ConnError::Timeout("frame body")),
             }
+            if session.is_poisoned() {
+                return self.refuse_poisoned(header.request_id).await;
+            }
             self.dispatch(&header, session).await?;
             shrink(&mut self.read_buf);
             shrink(&mut self.write_buf);
@@ -154,7 +160,7 @@ impl Conn<'_> {
         let hello_ok = Response::HelloOk {
             version: PROTOCOL_VERSION,
             max_frame_body,
-            batch_target: BATCH_TARGET,
+            batch_target: self.config.batch_target,
             server: SERVER_NAME,
         };
         self.send(header.request_id, &hello_ok).await?;
@@ -182,11 +188,7 @@ impl Conn<'_> {
         match dispatch::route(&request) {
             Route::Ping => self.send(id, &Response::Pong).await,
             Route::Statement => self.statement(header, session).await,
-            // Step 7 streams these as `Batch` frames.
-            Route::Streaming => {
-                self.send_error(id, ErrorCode::Internal, "streaming is not implemented")
-                    .await
-            }
+            Route::Streaming => self.stream(header, session).await,
             // Step 8 adds the transaction.
             Route::Transaction => {
                 self.send_error(id, ErrorCode::Internal, "transactions are not implemented")
@@ -213,10 +215,57 @@ impl Conn<'_> {
             Ok(Outcome::Replied) => self.write_out().await,
             Ok(Outcome::Fatal) => {
                 self.write_out().await?;
-                // The reply is sent; the server is stopping, so close.
-                Err(ConnError::Rejected)
+                Self::stop_poisoned(session)
             }
-            Err(StatementError::LockTimeout) => {
+            Err(e) => self.statement_failed(id, e, session).await,
+        }
+    }
+
+    /// Runs a streaming request: the blocking executor builds the frames and
+    /// this task only writes them, each under the write timeout. When a write
+    /// fails the receiver is dropped before waiting for the executor, so its
+    /// `blocking_send` fails, the scan stops and the lock is released.
+    async fn stream(&mut self, header: &FrameHeader, session: &Session) -> Result<(), ConnError> {
+        let id = header.request_id;
+        let (frames, mut queue) = mpsc::channel(STREAM_QUEUE);
+        let (spare_tx, spare_rx) = std::sync::mpsc::channel();
+        let task = match session
+            .stream(header, &mut self.read_buf, frames, spare_rx)
+            .await
+        {
+            Ok(task) => task,
+            Err(e) => return self.statement_failed(id, e, session).await,
+        };
+        let mut written = Ok(());
+        while let Some(mut frame) = queue.recv().await {
+            written = write_with_timeout(&mut self.stream, self.config.write_timeout, &frame).await;
+            if written.is_err() {
+                break;
+            }
+            frame.clear();
+            // A closed channel only means the executor is done with buffers.
+            drop(spare_tx.send(frame));
+        }
+        drop(queue);
+        let finished = session.finish_stream(task, &mut self.read_buf).await;
+        written?;
+        match finished {
+            Ok(Outcome::Replied) => Ok(()),
+            // The `Error(Poisoned)` frame was the last of the stream.
+            Ok(Outcome::Fatal) => Self::stop_poisoned(session),
+            Err(e) => self.statement_failed(id, e, session).await,
+        }
+    }
+
+    /// Answers a statement that got no reply from the database.
+    async fn statement_failed(
+        &mut self,
+        id: u32,
+        error: StatementError,
+        session: &Session,
+    ) -> Result<(), ConnError> {
+        match error {
+            StatementError::LockTimeout => {
                 self.send_error(
                     id,
                     ErrorCode::LockTimeout,
@@ -224,12 +273,37 @@ impl Conn<'_> {
                 )
                 .await
             }
-            Err(StatementError::Panicked) => {
-                self.send_error(id, ErrorCode::Internal, "internal error")
-                    .await
+            StatementError::Panicked => {
+                self.reply_poisoned(id, "a statement panicked: the server is stopping")
+                    .await?;
+                Self::stop_poisoned(session)
             }
-            Err(StatementError::Protocol(e)) => self.reject_protocol(id, e).await,
+            StatementError::Poisoned => self.refuse_poisoned(id).await,
+            StatementError::Cancelled => Err(ConnError::Rejected),
+            StatementError::Protocol(e) => self.reject_protocol(id, e).await,
         }
+    }
+
+    /// Ends the connection of the statement that poisoned the server, and
+    /// stops the server. The reply is already written.
+    fn stop_poisoned<T>(session: &Session) -> Result<T, ConnError> {
+        session.stop_server();
+        Err(ConnError::Rejected)
+    }
+
+    /// Answers `Poisoned` to a request and ends the connection.
+    async fn refuse_poisoned<T>(&mut self, id: u32) -> Result<T, ConnError> {
+        self.reject(
+            id,
+            ErrorCode::Poisoned,
+            "the server is stopping after a fatal error",
+        )
+        .await
+    }
+
+    /// Answers `Poisoned` and keeps the connection (the caller ends it).
+    async fn reply_poisoned(&mut self, id: u32, message: &str) -> Result<(), ConnError> {
+        self.send_error(id, ErrorCode::Poisoned, message).await
     }
 
     /// Reads a whole frame: header, size check, then body.
@@ -276,14 +350,7 @@ impl Conn<'_> {
 
     /// Writes the frame in the write buffer under the write timeout.
     async fn write_out(&mut self) -> Result<(), ConnError> {
-        let write = async {
-            self.stream.write_all(&self.write_buf).await?;
-            self.stream.flush().await
-        };
-        match timeout(self.config.write_timeout, write).await {
-            Ok(result) => Ok(result?),
-            Err(_) => Err(ConnError::Timeout("write")),
-        }
+        write_with_timeout(&mut self.stream, self.config.write_timeout, &self.write_buf).await
     }
 
     /// Sends an `Error` frame. No transaction exists yet, so the state is
@@ -325,6 +392,22 @@ impl Conn<'_> {
         };
         debug!(%error, "rejecting frame");
         self.reject(request_id, code, message).await
+    }
+}
+
+/// Writes `bytes` and flushes, all within `limit`.
+async fn write_with_timeout(
+    stream: &mut TcpStream,
+    limit: Duration,
+    bytes: &[u8],
+) -> Result<(), ConnError> {
+    let write = async {
+        stream.write_all(bytes).await?;
+        stream.flush().await
+    };
+    match timeout(limit, write).await {
+        Ok(result) => Ok(result?),
+        Err(_) => Err(ConnError::Timeout("write")),
     }
 }
 

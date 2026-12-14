@@ -4,7 +4,7 @@
 //! client's read buffer, so it must be dropped before the next call.
 //!
 //! The streaming requests (`Find`, `Aggregate`, `ListModels`, `ListIndexes`)
-//! and the transaction requests are added by later steps.
+//! are in `cursor`. The transaction requests are added by a later step.
 
 use super::{Client, ClientError};
 use crate::document::{DocumentRef, Uuid};
@@ -19,7 +19,7 @@ pub struct WriteResult {
     pub modified: u64,
 }
 
-const fn unexpected(expected: &'static str, got: &Response<'_>) -> ClientError {
+pub(super) const fn unexpected(expected: &'static str, got: &Response<'_>) -> ClientError {
     ClientError::UnexpectedResponse {
         expected,
         got: got.opcode(),

@@ -2,6 +2,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
 
 use tokio::net::{TcpListener, TcpStream};
@@ -29,8 +30,8 @@ impl Server {
         let listener = TcpListener::bind(config.listen).await?;
         let addr = listener.local_addr()?;
         let (stop_tx, stop_rx) = watch::channel(false);
-        // The sender is shared: a poisoned pager stops the server from a
-        // connection (ADR 0018).
+        // The sender is shared: a poisoned server stops itself from a
+        // connection (ADR 0017, ADR 0018).
         let stop_tx = Arc::new(stop_tx);
         let database = Arc::new(Mutex::new(database));
         let weak = Arc::downgrade(&database);
@@ -103,6 +104,8 @@ async fn accept_loop(
     let permits = Arc::new(Semaphore::new(config.max_connections));
     let mut conns: JoinSet<()> = JoinSet::new();
     let mut next_id: u64 = 0;
+    // Set by a panic or a poisoned pager; every connection checks it.
+    let poisoned = Arc::new(AtomicBool::new(false));
     loop {
         tokio::select! {
             _ = stop.changed() => break,
@@ -121,7 +124,8 @@ async fn accept_loop(
                 let session = Session::new(
                     Arc::clone(&database),
                     Arc::clone(&stop_tx),
-                    config.lock_wait,
+                    Arc::clone(&poisoned),
+                    Arc::clone(&config),
                 );
                 spawn_connection(&mut conns, &permits, &config, session, stream, span);
             }

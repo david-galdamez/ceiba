@@ -310,6 +310,12 @@ move is one owned guard and reused buffers. No `Rc`, no `Arc` of data, and no
 - SIGTERM is unix-only. Windows needs the cross-platform port (CLAUDE.md
   section 10).
 - One `fsync` per autocommit write. Group commit remains deferred (ADR 0015).
+- A panic in a blocking statement poisons the server: later requests answer
+  `Poisoned` and the server shuts down. Known gap: a panic after `wal.append`
+  but before `install_pool` inside `commit_op` could leave a stale pool, and
+  the checkpoint on drop would then write stale pages. Only `Result`-based code
+  runs in that window. Closing it needs a pager change (poison the pager from
+  outside so the drop skips the checkpoint); deferred.
 - `tracing` and `tracing-subscriber` add two dependencies (and their
   transitive crates) to the package.
 - Not in this ADR (see the Phase 11 roadmap): the wire format (ADR 0018),
