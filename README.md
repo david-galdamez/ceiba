@@ -8,15 +8,16 @@ full document database: MongoDB-style JSON-like documents, collections with
 validation, secondary indexes, ACID transactions, a binary TCP protocol, and
 eventually vector tables for similarity search.
 
-> **Status:** Phases 0 to 9 are done: an on-disk pager with a buffer pool, a
+> **Status:** Phases 0 to 11 are done: an on-disk pager with a buffer pool, a
 > persistent B+Tree behind a `StorageEngine` trait, a write-ahead log that makes
 > every B+Tree operation atomic and durable across crashes, a binary document
 > format with a UUID v7 `_id` and JSON input and output, a catalog of models with
 > per-model validation schemas, JSON filters and projections, partial updates
 > with `delete_many`, secondary indexes (single-field, compound and unique,
-> with index scans in queries), and multi-document ACID transactions, tested
-> through a REPL. Nothing here is production-ready. The project has no final
-> name yet.
+> with index scans in queries), multi-document ACID transactions, and an async
+> TCP server with a binary protocol, a client library and a client binary. Tested
+> through a REPL and over the network. Nothing here is production-ready. The
+> project has no final name yet.
 
 ---
 
@@ -168,8 +169,8 @@ which commits on `Ok` and aborts on `Err`.
 
 - **Isolation.** Transactions are serializable by serial execution: one
   transaction runs at a time, under a database-level exclusive lock. Readers
-  do not run beside a writer yet. Snapshot readers come with MVCC, after
-  Phase 11.
+  do not run beside a writer yet. Snapshot readers come with MVCC, the next
+  concurrency step.
 - **Commit.** A commit writes one WAL record with every page the transaction
   changed. Nothing reaches the database file before the commit (no-steal), and
   `begin` and `abort` write nothing.
@@ -214,6 +215,14 @@ dirty frames and reach the database file when they are evicted or at a
 checkpoint. The pages an operation changes stay in memory until its WAL record
 is durable (ADR 0006, ADR 0007).
 
+The server is split into four layers in the library. `protocol` holds the frame
+and body codecs, the requests, the replies and the error codes, with no I/O.
+`server` runs the accept loop, the connections, transactions, batches and
+shutdown. `client` is a blocking client over `std::net`. `cli` holds the command
+syntax that the REPL and `se-client` share. The wire format is in
+[ADR 0018](docs/decisions/0018-wire-protocol.md) and the server design in
+[ADR 0017](docs/decisions/0017-server-architecture.md).
+
 The storage engine sits behind a `StorageEngine` trait, so other
 implementations (for example an LSM-Tree) can be tried later.
 
@@ -232,7 +241,7 @@ implementations (for example an LSM-Tree) can be tried later.
 | 8     | [Secondary indexes: single-field, compound, unique, index scans](docs/roadmap/phase-8-indexes.md) | Done        |
 | 9     | [ACID transactions: multi-document, serializable, one database-level lock](docs/roadmap/phase-9-transactions.md) | Done        |
 | 10    | [Aggregation pipeline: $match, $project, $sort, $skip, $limit, $count, $group](docs/roadmap/phase-10-aggregation.md) | Done |
-| 11    | [Async TCP server (tokio), binary wire protocol, separate client binary](docs/roadmap/phase-11-server.md) | In progress |
+| 11    | [Async TCP server (tokio), binary wire protocol, separate client binary](docs/roadmap/phase-11-server.md) | Done |
 | 12    | Vector tables with an approximate nearest-neighbor index (e.g. HNSW)      | Future      |
 
 ## Getting started
@@ -241,7 +250,7 @@ Requirements: a recent stable Rust toolchain (edition 2024).
 
 ```bash
 cargo build
-cargo run -- [path]   # starts the test REPL (default file: repl.db)
+cargo run --bin storage-engine-rs -- [path]   # starts the test REPL (default file: repl.db)
 ```
 
 REPL commands. Data is stored in a database file (`repl.db` by default, or the
@@ -377,6 +386,43 @@ its `-wal` file first if they already exist. The guide
 [Inspecting a pager file and its WAL with `xxd`](docs/guides/inspect-pager-file.md)
 explains every byte of the file. The same guide's WAL section shows the `-wal`
 file, its records, and what `checkpoint` and a `kill -9` do to it.
+
+## Server and client
+
+`se-server` serves one database file over TCP. `se-client` is an interactive
+client that takes the same commands as the REPL and prints nearly the same
+output. The few differences are listed in `src/bin/se-client.rs`.
+
+```bash
+cargo run --bin se-server -- --db ./app.db --listen 127.0.0.1:7878
+cargo run --bin se-client -- --connect 127.0.0.1:7878
+```
+
+`se-server` creates the file when it does not exist. Its options are `--db`
+(default `se.db`), `--listen` (default `127.0.0.1:7878`) and `--max-connections`
+(default 128). `se-client --connect` defaults to `127.0.0.1:7878`. The REPL is
+still there, as a test tool: `cargo run --bin storage-engine-rs -- [path]`.
+
+**Security.** There is no authentication and no TLS. Anyone who can reach the
+port can read, write and drop data. The server listens on `127.0.0.1` by
+default, and it logs a warning when it is told to listen on another address. Do
+not bind it to a network you do not trust.
+
+**Logging.** `se-server` logs with `tracing`. `RUST_LOG` sets the level, and the
+default is `info`, for example `RUST_LOG=debug cargo run --bin se-server -- ...`.
+`se-client` logs nothing.
+
+**Transactions over the wire.** `begin` keeps the database lock for the
+connection until `commit` or `abort`, so other connections wait for it, for up to
+5 s. A transaction with no request for 30 s is aborted. Disconnecting aborts it
+too.
+
+**Stopping.** Ctrl-C stops the server, and so does SIGTERM on unix. The server
+stops accepting, gives each connection 10 s to finish its request, aborts the
+transactions that are still open, and checkpoints the WAL before it exits.
+
+A client for another language can follow the
+[wire protocol guide](docs/guides/wire-protocol.md).
 
 ## Development
 

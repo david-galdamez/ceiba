@@ -1,6 +1,6 @@
 # 0017. Server architecture
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-14
 
 ## Context
@@ -320,3 +320,92 @@ move is one owned guard and reused buffers. No `Rc`, no `Arc` of data, and no
   transitive crates) to the package.
 - Not in this ADR (see the Phase 11 roadmap): the wire format (ADR 0018),
   authentication, TLS, MVCC, streaming with `getMore`, and cursor timeouts.
+
+## Amendments
+
+### Amendment 1: implementation notes (2026-12-15)
+
+The decisions above stand. This amendment records how the code differs from the
+text, or adds detail the text did not give. It was checked against `src/server/`
+and `src/client/` at the end of Phase 11 (`feat/server`, commit `4a74de7`).
+
+a. **Transactions run through dispatch.** `Begin`, `Commit` and `Abort` are
+   ordinary statements on the blocking thread, like every other request. The
+   session does not decide when a transaction ends. After each statement it asks
+   `Database::in_transaction()`. If no transaction is open, the guard is dropped
+   on the blocking thread before the reply is written, and the session is Idle.
+   If one is open, the guard goes back into the session. The one exception is a
+   `Commit` or `Abort` with no transaction open: the connection answers
+   `NoTransaction` (403) without taking the lock.
+b. **The idle wait uses `peek`.** Inside a transaction, a connection waits for the
+   next byte with `TcpStream::peek` under the idle timeout. `peek` consumes
+   nothing, so a timeout cannot cut a header in two. The first design used
+   `readable()`, whose cached readiness was stale after a read that did not hit
+   `WouldBlock`.
+c. **Shutdown details.** An idle connection gets `ShuttingDown` with request id 0,
+   then it is closed. A request that was already read when the stop arrived is
+   refused with `ShuttingDown` under its own request id, and it is not started. A
+   request already running finishes first. `serve` always calls
+   `Session::close()`, whatever ended the connection, so an open transaction is
+   aborted and the lock is released. `ServerHandle::shutdown()` returns a
+   `ShutdownReport { forced, aborted_transaction, checkpointed, poisoned }`.
+   `forced` counts the connections aborted at the deadline. `aborted_transaction`
+   is set when the final step found a transaction that a forced connection left
+   open. `checkpointed` is false when the server was poisoned. After a poison, an
+   idle connection gets `Poisoned` (503) instead of `ShuttingDown`.
+d. **Panics and poisoning.** A panic inside a blocking statement is handled by
+   `PoisonOnPanic`, which is declared after the lock guard, so it drops first and
+   sets the shared flag before the lock is released. Later statements get
+   `Poisoned`, the server stops, and the final drop aborts the staged operation.
+   `ServerConfig::fault` is a `FaultHook` that runs under the lock before each
+   statement. The tests use it to cause a panic. It is `None` in `se-server`. The
+   pager gap in Consequences is still open.
+e. **Streaming as built.** The frames are built on the blocking thread by
+   `Emitter` (`src/server/stream.rs`). The connection task only writes them. The
+   channel holds two frames (`STREAM_QUEUE`), and `blocking_send` waits when it is
+   full. The connection sends each written buffer back through a std channel, so
+   a long stream reuses a few buffers. An empty result is `Done(0)`, with no empty
+   `Batch`. A batch closes before it would pass `batch_target`, and it always
+   holds at least one document. If a stream ends in `Error`, every batch before it
+   has `MORE` set. On the client, the streaming method is `Cursor::next_document`,
+   not `next`, because clippy reads `next` as an iterator method. Dropping a cursor
+   before `Done` or `Error` marks the client broken and shuts the socket down. The
+   server then notices at its next write, stops the scan and releases the lock.
+f. **`create_model_with`.** `create_model` and `create_model_with` both call the
+   private helper `create_model_encoded`, which runs one atomic operation.
+   `create_model` keeps its JSON path (`descriptor::encode`). `create_model_with`
+   checks the schema with `check_schema`, then stores it in its document form.
+g. **Doomed transactions.** The pager's doom flag is private and has no accessor.
+   `dispatch::is_doomed` reads the catalog root page, which returns
+   `TransactionAborted` in a doomed transaction. It runs only after a failed
+   statement. A `Pager::is_doomed()` accessor would remove that read. It is a
+   possible cleanup, not a fix.
+h. **Two messages for one condition.** The server answers `Commit` or `Abort` with
+   no transaction open as "no transaction is open" (`NoTransaction`, 403). The
+   pager's `Display` for the same error is "No transaction in progress". The text
+   differs on the wire and in the REPL. `tests/client_bin.rs` normalises the
+   difference, so the parity test passes. Pick one text in a later step.
+i. **Errors in a stream.** An `Error` that ends a stream is sent after the batches
+   already built. Those batches are all sent with `MORE` set, as ADR 0018 requires.
+   The client has already returned the documents of those batches from
+   `next_document` when the `Error` arrives, and the connection stays usable.
+j. **Limits the table did not list.** `frame_timeout` (30 s, `ServerConfig`)
+   bounds the read of each frame body. Inside a transaction it also bounds the
+   header read. A client that stops in the middle of a frame while it holds a
+   transaction keeps the lock for up to 30 s. The handshake timeout closes the
+   connection without an `Error` frame. The client's default read and write
+   timeouts are 30 s each.
+k. **No idle timeout outside a transaction.** A connection with no transaction
+   has no idle timeout. It holds one of the 128 permits until the client closes,
+   so 128 idle clients refuse the next connection. This is a known limit.
+l. **Logging as built (Q16).** The library emits `tracing` events and spans. The
+   `se-server` binary installs the subscriber (`RUST_LOG`, default `info`).
+   `se-client` installs no subscriber and logs nothing, so `RUST_LOG` has no
+   effect on it.
+m. **Binary options.** `se-server` takes `--db` (default `se.db`), `--listen`
+   (default `127.0.0.1:7878`) and `--max-connections` (default 128). The other
+   limits are `ServerConfig` fields, and only tests and library users set them.
+   `se-client` takes `--connect` (default `127.0.0.1:7878`).
+n. **Stop signals.** Ctrl-C works everywhere. SIGTERM is listened for under
+   `cfg(unix)`, with the shortcut note in `src/bin/se-server.rs`. On Linux, SIGTERM
+   ended a running server with `checkpointed: true`.

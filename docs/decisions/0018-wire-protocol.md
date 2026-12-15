@@ -1,6 +1,6 @@
 # 0018. Wire protocol
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-14
 
 ## Context
@@ -334,3 +334,47 @@ opcode.
 - The message text is for people. Drivers must branch on codes, not on text.
 - A binary protocol needs a documented layout for every language. The protocol
   guide (`docs/guides/wire-protocol.md`) is part of Phase 11 step 12.
+
+## Amendments
+
+### Amendment 1: implementation notes and table check (2026-12-15)
+
+Version 1 is frozen with this amendment. The decisions above stand. The amendment
+was checked against `src/protocol/` and `src/server/` at commit `4a74de7`.
+
+a. **The tables match the code.** Every request opcode (25), response opcode (13),
+   error code and number (44), and `Info` key of `Stats`, `Verify` and `Checkpoint`
+   is the same in `src/protocol/` and the code that answers it. The body layouts
+   in the request and response tables are the ones the decoders and encoders
+   read and write. No table row changed.
+b. **A bad document in a frame.** A `doc` field that fails `DocumentRef::parse`
+   gets `InvalidDocument` (210), not `MalformedFrame` (101), and the connection
+   is closed. The Decision section says a body that does not match its opcode is
+   `MalformedFrame`. A document that does not parse is the one case with its own
+   code.
+c. **A second `Hello`.** After the handshake, a `Hello` gets `Internal` (505) and the
+   connection stays open. The ADR does not say what to send. A later version can
+   give it a code of its own.
+d. **Request id 0.** `TooManyConnections` and an idle connection's `ShuttingDown`
+   carry request id 0. A request that was read when shutdown started gets
+   `ShuttingDown` with its own id. After a poison, an idle connection gets
+   `Poisoned` with id 0.
+e. **Fatal errors close the connection.** `Poisoned` (503) is followed by a close.
+   The server also stops (ADR 0017, amendment 1 c and d).
+f. **Transaction errors.** `Commit` or `Abort` with no transaction open gets
+   `NoTransaction` (403) with `txn_state` 0. `Begin` inside a transaction is the
+   engine's `TransactionInProgress` (402) with `txn_state` 1.
+g. **Streams.** A stream with no document is `Done(0)`. The server never sends an
+   empty `Batch`, although the decoder accepts a count of 0. An `Error` after
+   some batches leaves `MORE` set on all of them. The Decision text says the
+   client discards those documents. The client library does not: it hands them
+   out as they arrive, because it cannot know that an `Error` follows, and the
+   `Error` is reported after them.
+h. **Handshake timeout.** A client that does not finish `Hello` within 10 s is
+   closed with no `Error` frame.
+i. **Limits as sent.** `HelloOk` announces `max_frame_body` = 16,842,752 bytes
+   (`0x0101_0000`), which is `MAX_FRAME_BODY` (16 MiB + 64 KiB), and `batch_target`
+   = 1,048,576 bytes by default. Both were checked on a running server.
+j. **Client checks.** The client accepts a `HelloOk` only when its version is inside
+   the range it offered (`BadHandshake` otherwise). `Client::call` accepts request
+   id 0 only on an `Error` frame. The cursor accepts id 0 on any frame of a stream.

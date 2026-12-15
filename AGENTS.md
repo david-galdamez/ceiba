@@ -190,9 +190,11 @@ ADRs are required for: owned data instead of references (5.1), any `unsafe`
 | Document `_id`        | UUID                                                  |
 | Query language | JSON filters (MongoDB-style) over borrowed documents, planner over `_id` and secondary indexes, push executor; aggregation pipeline (`$match`, `$project`, `$skip`, `$limit`, `$sort`, `$count`, `$group`) with blocking stages capped at 100 MiB and index-backed `$sort` (ADRs 0012, 0016); `$set`/`$unset`/`$inc` rebuild-on-write, one atomic per multi-document write (ADR 0013) |
 | Indexes | Index descriptors inside the model descriptor, one B+Tree per index with key `enc(fields) ++ _id` and empty value; order-preserving encoding equal to `order::compare`; single-field, compound, unique (prefix probe); maintained in the same atomic operation as the document; arrays rejected; planner picks index scans; REPL `create-index`, `drop-index`, `indexes` (ADR 0014) |
-| Transactions | ACID, multi-document. Serializable through a database-level exclusive lock: `&mut Database` in process and `File::try_lock` on the database file across processes (`PagerError::Locked`); one `PageImages` WAL record per transaction, written at commit; a failed statement that staged a page dooms the transaction (`TransactionAborted`); DDL inside transactions; MVCC readers deferred until after Phase 11 (ADR 0015) |
-| Networking            | Async `tokio`, custom binary protocol                 |
-| Binaries              | Separate server and client (the REPL is temporary)    |
+| Transactions | ACID, multi-document. Serializable through a database-level exclusive lock: `&mut Database` in process and `File::try_lock` on the database file across processes (`PagerError::Locked`); one `PageImages` WAL record per transaction, written at commit; a failed statement that staged a page dooms the transaction (`TransactionAborted`); DDL inside transactions; MVCC readers are the next concurrency step (ADR 0015) |
+| Networking            | Async `tokio` server (128 connections, statements in `spawn_blocking` over `Arc<tokio::sync::Mutex<Database>>`), custom binary protocol v1, blocking `std::net` client (ADR 0017, ADR 0018) |
+| Server                | Connection-scoped transactions (disconnect aborts, idle 30 s then `TxnLost`), lock wait 5 s (`LockTimeout`, retryable), batched streams holding the lock, stop with a final checkpoint, fatal `Poisoned` (ADR 0017) |
+| Wire protocol         | Version 1 frozen (ADR 0018): 12-byte LE header with `request_id` and `MORE`, `body_len` checked before allocating, positional typed bodies with ADR 0008 documents, stable `u16` error codes by category, `txn_state` in every `Error`; driver guide in `docs/guides/wire-protocol.md` |
+| Binaries              | `se-server` and `se-client` in `src/bin` (placeholder names, ADR 0017); the REPL (`storage-engine-rs`) stays as a test tool |
 | Vectors               | Dedicated vector tables (future)                      |
 | Page size             | 4 KiB default, stored in file header (ADR 0001)       |
 | Pager file format | Common page header, file header on page 0, slotted pages with positional slots (ADR 0003) |
@@ -208,15 +210,19 @@ ADRs are required for: owned data instead of references (5.1), any `unsafe`
 
 ## 10. Open decisions
 
-- Concurrency control: MVCC readers (SQLite-WAL or LMDB style) after Phase 11.
-  Phase 9 uses one database-level exclusive lock (ADR 0015).
+- Concurrency control: MVCC readers (SQLite-WAL or LMDB style) are the next step
+  after Phase 11. Phases 9 and 11 use one database-level exclusive lock (ADR 0015,
+  ADR 0017).
 - Project name and license.
 - Cross-platform port: how to abstract positional file I/O (`read_exact_at`/
   `write_all_at` vs. Windows `seek_read`/`seek_write`), durable fsync on macOS
   (`F_FULLFSYNC`), OS randomness for UUIDs (`/dev/urandom` today), and adding
   macOS and Windows to CI. Known unix-only code: `src/storage/pager/disk.rs`,
-  `src/storage/wal/log.rs`, `src/storage/wal/recovery.rs`, and the tests
-  `tests/pager_disk.rs` and `tests/pager_freelist.rs`.
+  `src/storage/wal/log.rs`, `src/storage/wal/recovery.rs`, `src/document/uuid.rs`
+  (UUID v7 randomness from `/dev/urandom`, used by the REPL and `se-client`),
+  `src/bin/se-server.rs` (SIGTERM through `tokio::signal::unix`, under
+  `cfg(unix)`, with a `shortcut:` note), and the tests `tests/pager_disk.rs` and
+  `tests/pager_freelist.rs`.
   File lock: `File::try_lock` in `lock_exclusive` (`src/storage/pager/disk.rs`)
   is advisory on unix and mandatory on Windows, where other handles cannot
   read or write the locked file, so a backup tool cannot read the database

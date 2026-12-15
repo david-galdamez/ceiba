@@ -1,7 +1,8 @@
 # Phase 11: Server, wire protocol and client
 
-Status: in progress. ADR 0017 (server architecture) and ADR 0018 (wire protocol)
-are proposed. The steps below are each one commit on `feat/server`, in order.
+Status: done. ADR 0017 (server architecture) and ADR 0018 (wire protocol) are
+accepted, with amendments of 2026-12-15. The steps below were each one commit on
+`feat/server`, in order. Protocol version 1 is frozen (ADR 0018).
 
 Goal: an async TCP server (tokio) that serves one database to many clients over
 a documented binary protocol, a blocking client library, and a client binary
@@ -59,7 +60,9 @@ format, the WAL, the node format or the file header. The new dependency is
    requires a uuid `_id` and answers `MissingId` otherwise. The server never
    rebuilds a document.
 5. **Streaming.** `Find`, `Aggregate`, `ListModels` and `ListIndexes` send
-   batches while holding the lock. No `getMore` until MVCC.
+   batches while holding the lock. No `getMore` until MVCC. The client's streaming
+   method is `Cursor::next_document`, not `next`: clippy reads `next` as an
+   iterator method.
 6. **Transactions.** Scoped to the connection. Disconnect aborts. An idle
    transaction is aborted after 30 s and the connection then answers
    `TransactionTimedOut` until the client sends `Abort`.
@@ -82,7 +85,7 @@ format, the WAL, the node format or the file header. The new dependency is
     and `create_model` stays as is.
 15. **REPL.** The REPL stays during Phase 11, and step 11 checks that the client
     and the REPL give the same output.
-16. **Logging.** `tracing` in the server module, `tracing-subscriber` (`fmt`, `env-filter`) in the binaries (owner changed this from `eprintln!`, 2026-12-14).
+16. **Logging.** `tracing` in the server module, `tracing-subscriber` (`fmt`, `env-filter`) in the binaries (owner changed this from `eprintln!`, 2026-12-14). As built: `se-server` installs the subscriber (`RUST_LOG`, default `info`). `se-client` installs none and logs nothing, and the client library emits no events.
 17. **Checksum.** None in the protocol.
 18. **Statistics.** `Stats` and `Verify` reply with an `Info` document, which
     keeps the protocol free of one opcode per field.
@@ -145,6 +148,9 @@ Version 1, little endian. Full layout in ADR 0018.
 | Idle transaction | 30 s, then `TxnLost` until `Abort` | the connection state |
 | Write | 30 s | the socket write |
 | Handshake | 10 s | the connection task |
+| Frame body | 30 s after the header (`frame_timeout`, from step 4); the header too, inside a transaction (step 8) | the connection task |
+| Idle connection with no transaction | none: it holds one of the 128 permits | n/a (known limit) |
+| Client read and write | 30 s each, connect 10 s (`ClientConfig`) | the client socket |
 | Shutdown | 10 s deadline, then abort the rest | the shutdown task |
 
 ## Steps
@@ -155,19 +161,19 @@ Each step is one commit on `feat/server`, in order. Each commit passes
 
 | # | Step | Goal | Reading | Status |
 |---|---|---|---|---|
-| 0 | ADR and roadmap | ADR 0017 and 0018 (proposed), this file, README row 11 | Ch. 1 DBMS Architecture | In progress (`docs: add phase 11 plan and ADRs 0017, 0018`) |
-| 1 | Frame and body codec | header, body primitives, `MAX_FRAME_BODY` checked before allocating, proptests; `feat(protocol): add frame header and body codec` | Ch. 1 (transport) | Planned |
-| 2 | Requests | encode and decode for every request opcode; `feat(protocol): encode and decode requests` | Ch. 1 (transport) | Planned |
-| 3 | Responses and errors | response codec, `Batch`/`Done`/`Error`, stable error codes, the classifier that unwraps `QueryError`, `CatalogError`, `BTreeError` and `PagerError`; `feat(protocol): encode responses and error codes` | Ch. 1 | Planned |
-| 4 | Accept and handshake | tokio listener, semaphore, `Hello`/`HelloOk`, `BadMagic`, `UnsupportedVersion`, `HandshakeRequired`, 10 s handshake; adds `tokio`, `tracing`, `tracing-subscriber` and `src/bin/se-server.rs`; `feat(server): accept connections and handshake` | Ch. 1, Ch. 8 (failure models) | Planned |
-| 5 | Client library | blocking `std::net` client: connect, handshake, one request, read replies; `feat(client): add blocking client library` | Ch. 1 | Planned |
-| 6 | Shared database | `Arc<tokio::sync::Mutex<Database>>`, `spawn_blocking`, autocommit for every request; adds `Database::create_model_with(name, Option<ObjectRef>)`; `feat(server): run statements on the shared database` | Ch. 5 (locks) | Planned |
-| 7 | Streaming | `Find`, `Aggregate`, `ListModels`, `ListIndexes` in batches of about 1 MiB over a capacity-2 channel; `feat(server): stream results in batches` | Ch. 1 | Planned |
-| 8 | Transactions | `Begin`, `Commit`, `Abort` scoped to the connection; disconnect aborts; idle timeout and `TxnLost`; lock-wait timeout; defensive abort; serializability stress test; `feat(server): add connection-scoped transactions` | Ch. 5 (isolation, timeouts) | Planned |
-| 9 | Shutdown | `watch` channel, Ctrl-C, SIGTERM under `cfg(unix)` with a `shortcut:` note, 10 s deadline, final checkpoint in `spawn_blocking`, fatal `Poisoned`; `feat(server): shut down gracefully` | Ch. 8 and 9 (failure models, detection) | Planned |
-| 10 | Shared command parsing | REPL and client parse the same command syntax through `src/cli`; `refactor(cli): share command parsing` | n/a | Planned |
-| 11 | Client binary | `se-client` interactive REPL over the protocol, and a REPL parity test that checks the same commands give the same output; `feat(client): add interactive client binary` | n/a | Planned |
-| 12 | Docs | ADR 0017 and 0018 accepted, `docs/guides/wire-protocol.md`, README (roadmap row 11 and a Server section), CLAUDE.md sections 9 and 10; protocol frozen at version 1; `docs: close phase 11 server` | n/a | Planned |
+| 0 | ADR and roadmap | ADR 0017 and 0018 (proposed), this file, README row 11 | Ch. 1 DBMS Architecture | Done (`39604f6`, `docs: add phase 11 plan and ADRs 0017, 0018`) |
+| 1 | Frame and body codec | header, body primitives, `MAX_FRAME_BODY` checked before allocating, proptests; `feat(protocol): add frame header and body codec` | Ch. 1 (transport) | Done (`87576d1`) |
+| 2 | Requests | encode and decode for every request opcode; `feat(protocol): encode and decode requests` | Ch. 1 (transport) | Done (`3dc459e`) |
+| 3 | Responses and errors | response codec, `Batch`/`Done`/`Error`, stable error codes, the classifier that unwraps `QueryError`, `CatalogError`, `BTreeError` and `PagerError`; `feat(protocol): add responses and error codes` | Ch. 1 | Done (`a0a9218`) |
+| 4 | Accept and handshake | tokio listener, semaphore, `Hello`/`HelloOk`, `BadMagic`, `UnsupportedVersion`, `HandshakeRequired`, 10 s handshake; adds `tokio`, `tracing`, `tracing-subscriber` and `src/bin/se-server.rs`; `feat(server): accept connections and handshake` | Ch. 1, Ch. 8 (failure models) | Done (`20aec0d`) |
+| 5 | Client library | blocking `std::net` client: connect, handshake, one request, read replies; `feat(client): add blocking client library` | Ch. 1 | Done (`096a57a`) |
+| 6 | Shared database | `Arc<tokio::sync::Mutex<Database>>`, `spawn_blocking`, autocommit for every request; adds `Database::create_model_with(name, Option<ObjectRef>)`; `feat(server): run statements on the shared database` | Ch. 5 (locks) | Done (`f5c4750`) |
+| 7 | Streaming | `Find`, `Aggregate`, `ListModels`, `ListIndexes` in batches of about 1 MiB over a capacity-2 channel; `feat(server): stream query results in batches` | Ch. 1 | Done (`321446f`) |
+| 8 | Transactions | `Begin`, `Commit`, `Abort` scoped to the connection; disconnect aborts; idle timeout and `TxnLost`; lock-wait timeout; defensive abort; serializability stress test; `feat(server): add connection-scoped transactions` | Ch. 5 (isolation, timeouts) | Done (`394c035`) |
+| 9 | Shutdown | `watch` channel, Ctrl-C, SIGTERM under `cfg(unix)` with a `shortcut:` note, 10 s deadline, final checkpoint in `spawn_blocking`, fatal `Poisoned`; `feat(server): shut down gracefully` | Ch. 8 and 9 (failure models, detection) | Done (`34eaa07`) |
+| 10 | Shared command parsing | REPL and client parse the same command syntax through `src/cli`; `refactor(cli): share command parsing with the client` | n/a | Done (`9750ed0`) |
+| 11 | Client binary | `se-client` interactive REPL over the protocol, and a REPL parity test that checks the same commands give the same output; `feat(client): add the interactive client binary`, then `test(repl): wait for the count prompt line in the kill tests` (`4a74de7`) | n/a | Done (`36361c2`, `4a74de7`) |
+| 12 | Docs | ADR 0017 and 0018 accepted, `docs/guides/wire-protocol.md`, README (roadmap row 11 and a Server section), CLAUDE.md sections 9 and 10; protocol frozen at version 1; `docs: close phase 11 server` | n/a | Done (`docs: close phase 11 server`, this commit) |
 
 ### Step 0: ADR and roadmap
 
@@ -303,20 +309,84 @@ Each step is one commit on `feat/server`, in order. Each commit passes
 - Protocol changes after step 12 bump the version (ADR 0018).
 - No change to the document format, the WAL, the node format or the file header.
 
-## Known limits and follow-ups (expected)
+## What shipped
 
-- One global lock. A slow client that holds a batch, or an idle transaction
-  inside its timeout, stalls every other connection. MVCC readers are the fix,
-  after Phase 11.
-- No cursors. A streamed result holds the lock until its last batch.
-- No authentication and no TLS. Localhost by default.
-- No metrics endpoint.
-- SIGTERM is unix-only. Windows needs the cross-platform port (CLAUDE.md
-  section 10).
-- One `fsync` per autocommit write. Group commit remains deferred (ADR 0015).
-- The protocol has no checksum. A corrupted frame is caught by the document
-  parser or the engine, not by the protocol.
-- A `Find` result must be fully sent before the lock is released.
+- **`protocol`** (steps 1 to 3): the 12-byte header, the body primitives, a codec
+  for every request and reply opcode of ADR 0018, and 44 stable error codes with
+  the classifier that maps engine errors to them. No I/O and no tokio.
+- **`server`** (steps 4 and 6 to 9): `Server::start` with a listener, a semaphore
+  of 128 connections, the 10 s handshake, statements on
+  `Arc<tokio::sync::Mutex<Database>>` through `spawn_blocking`, streams in batches
+  of about 1 MiB, connection-scoped transactions with the lock-wait and idle
+  timeouts, and a stop that returns a `ShutdownReport`.
+- **`client`** (step 5): a blocking `std::net` client with a typed method for each
+  request. `Cursor` reads the streams.
+- **`cli`** (step 10): the command syntax shared by the REPL and `se-client`.
+- **Binaries.** `se-server` (`--db`, `--listen`, `--max-connections`) and
+  `se-client` (`--connect`). `se-client` gives the REPL's commands and output. A
+  parity test in `tests/client_bin.rs` runs one script through both.
+- **Engine.** `Database::create_model_with`, the schema as a document. No change to
+  the document format, the WAL, the node format or the file header.
+- **Tests.** `tests/protocol_*.rs` (frame, request and response round trips and
+  malformed input), `tests/server_*.rs` (handshake, operations, streams,
+  transactions, shutdown), `tests/client.rs`, and `tests/client_bin.rs`. The
+  transaction tests include a stress test: many connections move money between
+  accounts, and every reader sees the same total. That is the invariant the
+  database lock must keep.
+- **Docs.** ADR 0017 and 0018 are accepted, with amendments. The
+  [wire protocol guide](../guides/wire-protocol.md) has a worked hex session.
+- **Dependencies.** `tokio` with seven features, `tracing` and
+  `tracing-subscriber`, as ADR 0017 decided.
+
+## Known limits and follow-ups
+
+- **Global lock.** Every statement, stream and transaction holds the one
+  database lock, so a slow reader, a long stream or an open transaction stalls
+  every other connection. MVCC readers are the fix, and they are the next
+  concurrency step after Phase 11.
+- **No cursors.** A stream holds the lock until its last frame is sent. There is
+  no `getMore`.
+- **Idle connections.** A connection with no transaction has no idle timeout. It
+  holds one of the 128 permits until the client closes, so 128 idle clients refuse
+  the next one.
+- **Stalled frames.** A client that stops in the middle of a frame while it holds
+  a transaction keeps the lock until `frame_timeout` (30 s) closes the
+  connection.
+- **Client read timeout.** The Rust client's default read timeout is 30 s. A
+  statement that runs longer fails on the client, although the server finishes
+  it.
+- **No authentication and no TLS.** The default address is `127.0.0.1:7878`.
+  `se-server` warns when it is told to listen on another address.
+- **Poisoned pager gap.** A panic between `wal.append` and `install_pool` inside
+  `commit_op` could leave a stale pool. The checkpoint on drop would then write
+  stale pages. Closing it needs a pager change, so that the drop skips the
+  checkpoint when the pager was poisoned from outside. Deferred.
+- **`is_doomed` reads a page.** The pager's doom flag is private, so the server
+  reads the catalog root page to learn whether a transaction is doomed. A
+  `Pager::is_doomed()` accessor would remove the read.
+- **Two messages for one condition.** The server answers `Commit` or `Abort` with no
+  transaction as "no transaction is open". The pager says "No transaction in
+  progress". `tests/client_bin.rs` normalises the difference. Use one text.
+- **A second `Hello`** after the handshake gets `Internal` (505). The protocol has
+  no code of its own for it.
+- **A document that does not parse** in a request frame closes the connection
+  with `InvalidDocument` (210), not `MalformedFrame` (101). ADR 0018 amendment 1 b
+  records this.
+- **Timeouts are not set from the command line.** `se-server` exposes only
+  `--db`, `--listen` and `--max-connections`. The other limits are `ServerConfig`
+  fields.
+- **One `fsync` per autocommit write.** Group commit remains deferred (ADR 0015).
+- **SIGTERM is unix-only.** Windows needs the cross-platform port (CLAUDE.md
+  section 10). It is marked with a `shortcut:` note in `src/bin/se-server.rs`.
+- **Duplicated request building.** `se-client` builds requests and formats output
+  the way the REPL does, because the REPL runs the engine directly. The parity test
+  catches drift, but the two copies remain (`shortcut:` note in `se-client`).
+- **No checksum in the protocol.** A corrupted frame is caught by the document
+  parser or the engine, not by the protocol (Q17).
+- **Logging.** Only `se-server` installs a `tracing` subscriber. `se-client` logs
+  nothing, and there is no metrics endpoint.
+- **Memory.** Each connection can hold a 16 MiB frame, so 128 connections can
+  hold about 2 GiB in the worst case (a risk, not solved).
 
 ## Risks to watch
 
