@@ -121,7 +121,9 @@ impl<'c> Cursor<'c> {
             }
             (error @ Response::Error { .. }, _) => {
                 self.phase = Phase::Ended;
-                into_result(error).map(drop)
+                into_result(error)
+                    .map(drop)
+                    .inspect_err(|e| client.broken |= e.is_shutting_down())
             }
             (other, _) => {
                 client.broken = true;

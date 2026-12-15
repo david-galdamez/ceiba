@@ -67,6 +67,21 @@ pub enum ClientError {
     },
 }
 
+impl ClientError {
+    /// Whether the server refused because it is shutting down. The server
+    /// closes the connection after this error, so the client is unusable.
+    #[must_use]
+    pub const fn is_shutting_down(&self) -> bool {
+        matches!(
+            self,
+            Self::Server {
+                error_code: Some(ErrorCode::ShuttingDown),
+                ..
+            }
+        )
+    }
+}
+
 impl From<std::io::Error> for ClientError {
     fn from(e: std::io::Error) -> Self {
         use std::io::ErrorKind as K;

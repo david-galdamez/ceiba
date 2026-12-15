@@ -66,7 +66,7 @@ impl TestServer {
 impl Drop for TestServer {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
-            self.rt.block_on(handle.shutdown());
+            drop(self.rt.block_on(handle.shutdown()));
         }
     }
 }

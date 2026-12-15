@@ -18,7 +18,7 @@ use storage_engine_rs::document::json::{JsonMode, parse_into_mode};
 use storage_engine_rs::document::{DocumentBuilder, DocumentRef, Uuid, Value};
 use storage_engine_rs::protocol::{ErrorCode, FindRequest, Request, Response, opcode};
 use storage_engine_rs::query::{parse_json, parse_pipeline};
-use storage_engine_rs::server::{FaultHook, Server, ServerConfig, ServerHandle};
+use storage_engine_rs::server::{FaultHook, Server, ServerConfig, ServerHandle, ShutdownReport};
 use storage_engine_rs::storage::btree::BTree;
 use storage_engine_rs::storage::pager::disk::PagerOptions;
 use tempfile::TempDir;
@@ -80,17 +80,16 @@ impl TestServer {
     }
 
     /// Stops the server and waits until the database is closed.
-    fn stop(&mut self) -> anyhow::Result<()> {
+    fn stop(&mut self) -> anyhow::Result<ShutdownReport> {
         let handle = self.handle.take().context("already stopped")?;
-        self.rt.block_on(handle.shutdown());
-        Ok(())
+        Ok(self.rt.block_on(handle.shutdown())?)
     }
 }
 
 impl Drop for TestServer {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
-            self.rt.block_on(handle.shutdown());
+            drop(self.rt.block_on(handle.shutdown()));
         }
     }
 }
@@ -663,7 +662,8 @@ fn a_panic_in_a_statement_poisons_the_server_and_commits_nothing() -> anyhow::Re
     }
 
     // The server stopped itself: wait for the final drop of the database.
-    server.stop()?;
+    let report = server.stop()?;
+    ensure!(report.poisoned && !report.checkpointed, "{report:?}");
     let db = Database::open(&server.path)?;
     let mut out = Vec::new();
     for n in 1..=3 {

@@ -2,18 +2,50 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore, TryAcquireError, watch};
+use tokio::task::JoinError;
 use tokio::task::JoinSet;
+use tokio::time::timeout;
 use tracing::{Instrument, debug, error, info, info_span, warn};
 
 use super::config::ServerConfig;
 use super::conn;
 use super::session::Session;
 use crate::catalog::Database;
+use crate::storage::pager::error::PagerError;
+
+/// Why a shutdown did not finish cleanly.
+#[derive(Debug, thiserror::Error)]
+pub enum ServerError {
+    /// The final checkpoint failed. The WAL is kept, so reopening the
+    /// database recovers every committed transaction (ADR 0006).
+    #[error("the final checkpoint failed: {0}")]
+    Checkpoint(#[source] PagerError),
+    /// The accept task or the final blocking task panicked or was cancelled.
+    #[error("a server task failed: {0}")]
+    Task(#[from] JoinError),
+}
+
+/// What a completed shutdown did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShutdownReport {
+    /// Connection tasks still running at the deadline, which were aborted.
+    pub forced: usize,
+    /// Whether the final step found a transaction open and aborted it. This
+    /// happens when a connection was forced while it held the lock.
+    pub aborted_transaction: bool,
+    /// Whether the final checkpoint ran. It is skipped when the server was
+    /// poisoned (ADR 0017): the pager state is not trusted, and the next open
+    /// recovers from the WAL.
+    pub checkpointed: bool,
+    /// Whether the server had met a fatal error (a panic or a poisoned pager).
+    pub poisoned: bool,
+}
 
 /// Entry point of the server.
 #[derive(Debug)]
@@ -60,7 +92,7 @@ pub struct ServerHandle {
     /// Weak, so the handle never keeps the database open after the server
     /// stopped (the accept loop owns it).
     database: Weak<Mutex<Database>>,
-    task: tokio::task::JoinHandle<()>,
+    task: tokio::task::JoinHandle<Result<ShutdownReport, ServerError>>,
 }
 
 impl ServerHandle {
@@ -79,18 +111,29 @@ impl ServerHandle {
         self.database.upgrade()
     }
 
-    /// Stops accepting, closes the connections and drops the database on a
-    /// blocking thread (the drop checkpoints the WAL).
+    /// Stops the server gracefully (ADR 0017, section 6) and waits for it:
     ///
-    /// shortcut: connections are aborted at once. Step 9 drains them with a
-    /// deadline and sends `ShuttingDown`.
-    pub async fn shutdown(self) {
+    /// 1. The stop state is set and the listener closes: no new connections.
+    /// 2. Each connection finishes the request it is running (a stream runs to
+    ///    its end), sends `ShuttingDown` with request id 0 and closes. A
+    ///    connection that closes aborts its open transaction.
+    /// 3. Past `shutdown_deadline` the remaining connection tasks are
+    ///    aborted.
+    /// 4. On a blocking thread: take the lock, abort any transaction left
+    ///    open by an aborted task, checkpoint (skipped when poisoned) and
+    ///    drop the database, which releases the file lock.
+    ///
+    /// The server may already be stopping (a poisoned server stops itself);
+    /// this then just waits for it and returns the same report.
+    ///
+    /// # Errors
+    /// [`ServerError::Checkpoint`] if the final checkpoint failed, or
+    /// [`ServerError::Task`] if a server task panicked.
+    pub async fn shutdown(self) -> Result<ShutdownReport, ServerError> {
         let Self { stop_tx, task, .. } = self;
         // `send_replace` works even when the loop (the only receiver) is gone.
         stop_tx.send_replace(true);
-        if let Err(e) = task.await {
-            error!(error = %e, "accept task failed");
-        }
+        task.await?
     }
 }
 
@@ -100,7 +143,7 @@ async fn accept_loop(
     database: Arc<Mutex<Database>>,
     stop_tx: Arc<watch::Sender<bool>>,
     mut stop: watch::Receiver<bool>,
-) {
+) -> Result<ShutdownReport, ServerError> {
     let permits = Arc::new(Semaphore::new(config.max_connections));
     let mut conns: JoinSet<()> = JoinSet::new();
     let mut next_id: u64 = 0;
@@ -131,15 +174,85 @@ async fn accept_loop(
             }
         }
     }
-    info!("shutting down");
+    info!("shutting down: no longer accepting");
+    // Closing the listener makes the OS refuse new connections at once.
+    drop(listener);
+    let forced = drain(&mut conns, config.shutdown_deadline).await;
+    let poisoned = poisoned.load(Ordering::SeqCst);
+    info!(forced, poisoned, "connections closed: closing the database");
+    let report = close_database(database, forced, poisoned).await;
+    match &report {
+        Ok(report) => info!(?report, "stopped"),
+        Err(e) => error!(error = %e, "stopped with an error"),
+    }
+    report
+}
+
+/// Waits for every connection task. Past `deadline` the rest are aborted;
+/// returns how many. An aborted task may hold a transaction guard: its drop
+/// releases the lock without an abort, so [`close_database`] aborts it.
+async fn drain(conns: &mut JoinSet<()>, deadline: Duration) -> usize {
+    let finished = timeout(deadline, async {
+        while conns.join_next().await.is_some() {}
+    });
+    if finished.await.is_ok() {
+        return 0;
+    }
+    let forced = conns.len();
+    warn!(forced, "shutdown deadline passed: aborting connections");
     conns.abort_all();
     while conns.join_next().await.is_some() {}
-    // Dropping the database checkpoints the WAL: blocking I/O.
-    let closed = tokio::task::spawn_blocking(move || drop(database)).await;
-    if let Err(e) = closed {
-        error!(error = %e, "closing the database failed");
-    }
-    info!("stopped");
+    forced
+}
+
+/// The final step, on a blocking thread (it waits for the lock and does file
+/// I/O): abort a transaction left open, checkpoint unless poisoned, and drop
+/// the database so its file lock is released.
+///
+/// shortcut: a poisoned server skips the checkpoint, because its pager state
+/// cannot be trusted (ADR 0017). The pager has no query for "poisoned", so
+/// this relies on the server flag; a pager poisoned by a failed checkpoint
+/// still answers `Poisoned`, which is reported as skipped too.
+///
+/// If a caller still holds a clone of the database (tests do), the lock and
+/// the checkpoint are done but the file stays open until that clone drops.
+async fn close_database(
+    database: Arc<Mutex<Database>>,
+    forced: usize,
+    poisoned: bool,
+) -> Result<ShutdownReport, ServerError> {
+    tokio::task::spawn_blocking(move || {
+        let mut guard = database.blocking_lock();
+        let aborted_transaction = guard.in_transaction();
+        if aborted_transaction {
+            warn!("a transaction was still open: aborting it");
+            if let Err(e) = guard.abort() {
+                error!(error = %e, "aborting the transaction failed");
+            }
+        }
+        let checkpointed = if poisoned {
+            warn!("the server is poisoned: skipping the final checkpoint");
+            false
+        } else {
+            match guard.engine_mut().pager_mut().checkpoint() {
+                Ok(()) => true,
+                Err(PagerError::Poisoned) => {
+                    warn!("the pager is poisoned: skipped the final checkpoint");
+                    false
+                }
+                Err(e) => return Err(ServerError::Checkpoint(e)),
+            }
+        };
+        drop(guard);
+        drop(database);
+        Ok(ShutdownReport {
+            forced,
+            aborted_transaction,
+            checkpointed,
+            poisoned,
+        })
+    })
+    .await?
 }
 
 fn spawn_connection(

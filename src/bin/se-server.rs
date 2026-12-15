@@ -68,9 +68,34 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("cannot listen on {}", args.listen))?;
     info!(addr = %handle.addr(), db = %args.db.display(), "ready");
-    tokio::signal::ctrl_c()
+    wait_for_stop_signal().await?;
+    info!("stop signal received: shutting down");
+    let report = handle
+        .shutdown()
         .await
-        .context("cannot wait for Ctrl-C")?;
-    handle.shutdown().await;
+        .context("shutdown failed: the WAL is kept, and the next open recovers from it")?;
+    info!(?report, "bye");
     Ok(())
+}
+
+/// Waits for Ctrl-C, or for SIGTERM on unix.
+///
+/// shortcut: SIGTERM is unix-only, so Windows stops on Ctrl-C only. This is
+/// the cross-platform port item in CLAUDE.md section 10.
+async fn wait_for_stop_signal() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).context("cannot wait for SIGTERM")?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result.context("cannot wait for Ctrl-C"),
+            _ = term.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c()
+            .await
+            .context("cannot wait for Ctrl-C")
+    }
 }

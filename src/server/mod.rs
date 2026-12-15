@@ -12,4 +12,4 @@ mod session;
 mod stream;
 
 pub use config::{FaultHook, ServerConfig};
-pub use listener::{Server, ServerHandle};
+pub use listener::{Server, ServerError, ServerHandle, ShutdownReport};

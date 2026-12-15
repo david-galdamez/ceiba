@@ -113,16 +113,40 @@ pub async fn reject_busy(stream: TcpStream, config: &ServerConfig) {
 
 impl Conn<'_> {
     async fn run(&mut self, session: &mut Session) -> Result<(), ConnError> {
+        let mut stop = session.subscribe_stop();
         self.handshake().await?;
         loop {
-            // Outside a transaction there is no deadline while idle: the
-            // frame deadline starts once the header has arrived. Step 9 adds
-            // shutdown handling here, outside any partial read.
+            // Between requests the connection waits for the first byte of the
+            // next header or for the stop signal, with `peek` (cancel-safe:
+            // it consumes nothing, so a stop never cuts a frame in two). A
+            // request that is already running is never interrupted: it
+            // finishes, and the stop is seen here.
+            if session.is_stopping() {
+                self.txn_state = session.txn_state();
+                return self.refuse_shutting_down(0, session.is_poisoned()).await;
+            }
+            let mut probe = [0u8; 1];
+            let idle = if session.in_transaction() {
+                Some(self.config.idle_txn_timeout)
+            } else {
+                None
+            };
+            let ready = tokio::select! {
+                () = stopped(&mut stop) => {
+                    self.txn_state = session.txn_state();
+                    return self.refuse_shutting_down(0, session.is_poisoned()).await;
+                }
+                // The idle timeout only applies inside a transaction.
+                ready = async {
+                    match idle {
+                        Some(limit) => timeout(limit, self.stream.peek(&mut probe)).await.ok(),
+                        None => Some(self.stream.peek(&mut probe).await),
+                    }
+                } => ready,
+            };
+            // An I/O error or EOF here is for the real read below to report.
             let header = if session.in_transaction() {
-                let mut probe = [0u8; 1];
-                let waited = timeout(self.config.idle_txn_timeout, self.stream.peek(&mut probe));
-                // An I/O error here is for the real read below to report.
-                if waited.await.is_err() {
+                if ready.is_none() {
                     // Nothing was read, so the stream is still on a frame
                     // boundary. The session is `Lost` now and holds no lock.
                     session.expire().await;
@@ -144,6 +168,11 @@ impl Conn<'_> {
             self.txn_state = session.txn_state();
             if session.is_poisoned() {
                 return self.refuse_poisoned(header.request_id).await;
+            }
+            // The stop came while this request was being read: it is not
+            // started.
+            if session.is_stopping() {
+                return self.refuse_shutting_down(header.request_id, false).await;
             }
             self.dispatch(&header, session).await?;
             shrink(&mut self.read_buf);
@@ -366,6 +395,25 @@ impl Conn<'_> {
         Err(ConnError::Rejected)
     }
 
+    /// Answers `ShuttingDown` and ends the connection. `request_id` is 0 for
+    /// the unsolicited frame sent to an idle connection (ADR 0018). The
+    /// session is closed by [`serve`] right after, which aborts a transaction.
+    async fn refuse_shutting_down<T>(
+        &mut self,
+        request_id: u32,
+        poisoned: bool,
+    ) -> Result<T, ConnError> {
+        if poisoned {
+            return self.refuse_poisoned(request_id).await;
+        }
+        self.reject(
+            request_id,
+            ErrorCode::ShuttingDown,
+            "the server is shutting down",
+        )
+        .await
+    }
+
     /// Answers `Poisoned` to a request and ends the connection.
     async fn refuse_poisoned<T>(&mut self, id: u32) -> Result<T, ConnError> {
         self.reject(
@@ -468,6 +516,13 @@ impl Conn<'_> {
         debug!(%error, "rejecting frame");
         self.reject(request_id, code, message).await
     }
+}
+
+/// Completes when the stop state is (or already was) true, or when the server
+/// is gone. Cancel-safe.
+async fn stopped(stop: &mut tokio::sync::watch::Receiver<bool>) {
+    // An error means the sender is gone, which also means the server stopped.
+    drop(stop.wait_for(|stopping| *stopping).await);
 }
 
 /// Writes `bytes` and flushes, all within `limit`.

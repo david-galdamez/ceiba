@@ -153,12 +153,22 @@ impl Session {
         self.poisoned.load(Ordering::SeqCst)
     }
 
-    /// Asks the server to stop. The connection calls it after the reply that
-    /// reports the fatal error is written, so the reply is not cut off.
-    /// Step 9 makes the stop graceful.
+    /// Asks the server to stop (gracefully: see the listener). The connection
+    /// calls it after the reply that reports the fatal error is written, so
+    /// the reply is not cut off.
     pub(super) fn stop_server(&self) {
         error!("the server is poisoned: stopping");
         self.stop.send_replace(true);
+    }
+
+    /// A receiver of the stop state, for the connection to wait on.
+    pub(super) fn subscribe_stop(&self) -> watch::Receiver<bool> {
+        self.stop.subscribe()
+    }
+
+    /// Whether the server was asked to stop.
+    pub(super) fn is_stopping(&self) -> bool {
+        *self.stop.borrow()
     }
 
     /// Whether this connection holds the lock for an open transaction.

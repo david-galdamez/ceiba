@@ -173,7 +173,7 @@ impl Client {
                 got: 0,
             });
         }
-        into_result(response)
+        into_result(response).inspect_err(|e| self.broken |= e.is_shutting_down())
     }
 
     /// Sends `Hello` and stores the server's answer.
