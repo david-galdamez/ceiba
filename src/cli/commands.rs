@@ -1,3 +1,5 @@
+//! The quoted (shell-style) command syntax, parsed by clap.
+
 use clap::{Parser, Subcommand};
 
 /// Program for a document database

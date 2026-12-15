@@ -2,9 +2,8 @@ use std::io::{BufRead, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
-use clap::Parser;
-
 use storage_engine_rs::catalog::{CatalogError, Database};
+use storage_engine_rs::cli::{self, CliError, ParsedCommand};
 use storage_engine_rs::document::json::{self, JsonMode};
 use storage_engine_rs::document::{DocumentBuilder, DocumentError, DocumentRef, Uuid, Value};
 use storage_engine_rs::query::{
@@ -21,8 +20,6 @@ use storage_engine_rs::storage::{
     pager::{disk::PagerOptions, error::PagerError},
     wal::{log::wal_path, recovery::RecoveryReport},
 };
-
-use crate::cmd::commands;
 
 /// Errors of the test REPL: bad input, I/O, and catalog or document failures.
 #[derive(thiserror::Error, Debug)]
@@ -47,6 +44,15 @@ pub enum ReplError {
     InUse(PathBuf),
     #[error("found {wal} without {db}: remove it to start a new database", wal = .wal.display(), db = .db.display())]
     StaleWal { db: PathBuf, wal: PathBuf },
+}
+
+impl From<CliError> for ReplError {
+    fn from(error: CliError) -> Self {
+        match error {
+            CliError::Input(message) => Self::Input(message),
+            CliError::Parse(error) => Self::Parse(error),
+        }
+    }
 }
 
 type ReplResult<T> = Result<T, ReplError>;
@@ -174,84 +180,9 @@ pub fn run(path: &Path) -> ReplResult<()> {
     Ok(())
 }
 
-/// Splits the first whitespace-delimited word off `text`.
-fn take_word(text: &str) -> Option<(&str, &str)> {
-    let (word, rest) = text.trim_start().split_once(char::is_whitespace)?;
-    Some((word, rest.trim()))
-}
-
-/// Strips the command word from `line`, if `line` is that command.
-fn after_command<'l>(line: &'l str, command: &str) -> Option<&'l str> {
-    line.strip_prefix(command)
-        .filter(|r| r.starts_with(char::is_whitespace))
-}
-
-/// Splits `command <word> <json>` without shell quoting, so the JSON keeps
-/// its spaces and quotes. Returns `None` if the line is not that command, has
-/// no word, or the rest does not start with `{`; the caller then falls back
-/// to the quoted syntax.
-fn raw_args<'l>(line: &'l str, command: &str) -> Option<(&'l str, &'l str)> {
-    raw_args_open(line, command, '{')
-}
-
-/// [`raw_args`] where the raw text starts with `open` (`[` for a pipeline).
-fn raw_args_open<'l>(line: &'l str, command: &str, open: char) -> Option<(&'l str, &'l str)> {
-    let (word, json) = take_word(after_command(line, command)?)?;
-    json.starts_with(open).then_some((word, json))
-}
-
-/// Like [`raw_args`] for `command <word> <word> <json>`.
-fn raw_args2<'l>(line: &'l str, command: &str) -> Option<(&'l str, &'l str, &'l str)> {
-    let (first, rest) = take_word(after_command(line, command)?)?;
-    let (second, json) = take_word(rest)?;
-    json.starts_with('{').then_some((first, second, json))
-}
-
 const NO_WORDS: &[&str] = &[];
 
-/// Splits up to two leading JSON objects off `text` (which starts with `{`),
-/// so they keep their spaces. Returns them and the remaining text.
-fn split_json(text: &str) -> ReplResult<([Option<&str>; 2], &str)> {
-    let mut stream = serde_json::Deserializer::from_str(text).into_iter::<serde::de::IgnoredAny>();
-    let mut found = [None; 2];
-    let mut start = 0;
-    for slot in &mut found {
-        if !text
-            .get(start..)
-            .is_some_and(|t| t.trim_start().starts_with('{'))
-        {
-            break;
-        }
-        match stream.next() {
-            Some(Ok(_)) => {
-                let end = stream.byte_offset();
-                *slot = text.get(start..end).map(str::trim);
-                start = end;
-            }
-            Some(Err(e)) => return Err(ReplError::Input(format!("invalid JSON: {e}"))),
-            None => break,
-        }
-    }
-    Ok((found, text.get(start..).unwrap_or_default()))
-}
-
-/// Same split for words already cut by the shell-style syntax: leading words
-/// that start with `{` are the JSON values.
-fn leading_json<S: AsRef<str>>(args: &[S]) -> ([Option<&str>; 2], &[S]) {
-    let n = args
-        .iter()
-        .take(2)
-        .take_while(|a| a.as_ref().starts_with('{'))
-        .count();
-    let (json, words) = args.split_at(n);
-    let mut found = [None; 2];
-    for (slot, a) in found.iter_mut().zip(json) {
-        *slot = Some(a.as_ref());
-    }
-    (found, words)
-}
-
-/// Runs `query`, `count` or `explain` on already split arguments.
+/// Runs `query`, `count` or `explain` on already parsed arguments.
 fn run_query(
     command: &str,
     model: &str,
@@ -260,12 +191,6 @@ fn run_query(
     db: &Database,
     out: &mut impl Write,
 ) -> ReplResult<()> {
-    let is_query = command == "query";
-    if (!is_query && (json[1].is_some() || !words.is_empty()))
-        || (command == "explain" && json[0].is_none())
-    {
-        return Err(ReplError::Input(format!("wrong arguments for {command}")));
-    }
     let (mut filter_buf, mut proj_buf) = (Vec::new(), Vec::new());
     query::parse_json(json[0].unwrap_or("{}"), &mut filter_buf)?;
     let filter = Filter::new(DocumentRef::parse(&filter_buf)?.root())?;
@@ -280,24 +205,17 @@ fn run_query(
                 }
                 None => None,
             };
-            let mut options = FindOptions {
+            let parsed = cli::parse_query_options(words)?;
+            let options = FindOptions {
                 projection: projection.as_ref(),
-                ..FindOptions::default()
+                skip: parsed.skip,
+                limit: parsed.limit,
+                direction: if parsed.reverse {
+                    Direction::Reverse
+                } else {
+                    Direction::Forward
+                },
             };
-            let mut it = words.iter().map(AsRef::as_ref);
-            while let Some(word) = it.next() {
-                let mut number = || {
-                    it.next()
-                        .and_then(|n| n.parse::<u64>().ok())
-                        .ok_or_else(|| ReplError::Input(format!("{word} needs a number")))
-                };
-                match word {
-                    "skip" => options.skip = number()?,
-                    "limit" => options.limit = Some(number()?),
-                    "reverse" => options.direction = Direction::Reverse,
-                    other => return Err(ReplError::Input(format!("unknown option '{other}'"))),
-                }
-            }
             exec::find(db, model, &filter, options, |doc| {
                 let io = |e| QueryError::Document(DocumentError::from(e));
                 match doc.id() {
@@ -340,36 +258,20 @@ fn run_aggregate(
     Ok(())
 }
 
-/// Splits the text after `aggregate <model>` into the pipeline and an
-/// optional trailing `explain` word. A pipeline ends in `]`, so the word
-/// cannot be part of it.
-fn split_explain(rest: &str) -> (&str, bool) {
-    let rest = rest.trim_end();
-    match rest.strip_suffix("explain") {
-        Some(head) if head.ends_with(char::is_whitespace) => (head.trim_end(), true),
-        _ => (rest, false),
-    }
-}
-
-/// Runs `update-many`, `update-one` or `delete-many` on already split
-/// arguments. Updates need a filter and an update; `delete-many` only a filter.
+/// Runs `update-many` or `update-one` (with an update), or `delete-many`
+/// (without one).
 fn run_write(
     command: &str,
     model: &str,
-    json: [Option<&str>; 2],
-    extra: usize,
+    filter: &str,
+    update: Option<&str>,
     db: &mut Database,
     out: &mut impl Write,
 ) -> ReplResult<()> {
-    let wrong = || ReplError::Input(format!("wrong arguments for {command}"));
     let (mut filter_buf, mut update_buf) = (Vec::new(), Vec::new());
-    let filter_text = json[0].ok_or_else(wrong)?;
-    if extra != 0 || (command == "delete-many") != json[1].is_none() {
-        return Err(wrong());
-    }
-    query::parse_json(filter_text, &mut filter_buf)?;
+    query::parse_json(filter, &mut filter_buf)?;
     let filter = Filter::new(DocumentRef::parse(&filter_buf)?.root())?;
-    if let Some(text) = json[1] {
+    if let Some(text) = update {
         query::parse_json(text, &mut update_buf)?;
         let update = Update::new(DocumentRef::parse(&update_buf)?.root())?;
         let result = if command == "update-one" {
@@ -388,64 +290,18 @@ fn run_write(
     Ok(())
 }
 
-/// Runs `line` if it is a command with raw JSON arguments. Returns whether it did.
-fn raw_response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<bool> {
-    // Raw path: the JSON text is kept intact, unlike with shlex.
-    if let Some((model, json)) = raw_args(line, "insert") {
-        insert(model, json, db, out)?;
-        return Ok(true);
-    }
-    if let Some((model, id, json)) = raw_args2(line, "replace") {
-        replace(model, id, json, db, out)?;
-        return Ok(true);
-    }
-    if let Some((name, schema)) = raw_args(line, "create-model") {
-        db.create_model(name, Some(schema))?;
-        writeln!(out, "OK")?;
-        return Ok(true);
-    }
-    if let Some((model, rest)) = raw_args_open(line, "aggregate", '[') {
-        let (pipeline, explain) = split_explain(rest);
-        run_aggregate(model, pipeline, explain, db, out)?;
-        return Ok(true);
-    }
-    for command in ["query", "count", "explain"] {
-        if let Some((model, rest)) = raw_args(line, command) {
-            let (json, tail) = split_json(rest)?;
-            let words =
-                shlex::split(tail).ok_or(ReplError::Input(String::from("Invalid quoting")))?;
-            run_query(command, model, json, &words, db, out)?;
-            return Ok(true);
-        }
-    }
-    for command in ["update-many", "update-one", "delete-many"] {
-        if let Some((model, rest)) = raw_args(line, command) {
-            let (json, tail) = split_json(rest)?;
-            let words =
-                shlex::split(tail).ok_or(ReplError::Input(String::from("Invalid quoting")))?;
-            run_write(command, model, json, words.len(), db, out)?;
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
+/// Parses `line` and runs it. Returns whether the command was `exit`.
 fn response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<bool> {
-    if raw_response(line, db, out)? {
-        return Ok(false);
-    }
-    let args = shlex::split(line).ok_or(ReplError::Input(String::from("Invalid quoting")))?;
-    let cli = commands::Cmd::try_parse_from(args)?;
-    match cli.command {
-        commands::Command::CreateModel { name, schema } => {
+    match cli::parse_line(line)? {
+        ParsedCommand::CreateModel { name, schema } => {
             db.create_model(&name, schema.as_deref())?;
             writeln!(out, "OK")?;
         }
-        commands::Command::DropModel { name } => {
+        ParsedCommand::DropModel { name } => {
             db.drop_model(&name)?;
             writeln!(out, "OK")?;
         }
-        commands::Command::Models => {
+        ParsedCommand::Models => {
             db.models(|name, descriptor| {
                 match descriptor.schema {
                     Some(schema) => writeln!(out, "{name} {}", Value::Object(schema)),
@@ -454,16 +310,25 @@ fn response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<b
                 .map_err(|e| CatalogError::Document(DocumentError::from(e)))
             })?;
         }
-        commands::Command::Insert { model, json } => insert(&model, &json, db, out)?,
-        commands::Command::Replace { model, id, json } => replace(&model, &id, &json, db, out)?,
-        commands::Command::Find { model, id } => find(&model, &id, db, out)?,
-        commands::Command::Delete { model, id } => delete(&model, &id, db, out)?,
-        commands::Command::Scan { model } => scan(&model, db, out)?,
-        commands::Command::Query { model, args } => {
-            let (json, words) = leading_json(&args);
-            run_query("query", &model, json, words, db, out)?;
-        }
-        commands::Command::Count { model, filter } => {
+        ParsedCommand::Insert { model, json } => insert(&model, &json, db, out)?,
+        ParsedCommand::Replace { model, id, json } => replace(&model, &id, &json, db, out)?,
+        ParsedCommand::Find { model, id } => find(&model, &id, db, out)?,
+        ParsedCommand::Delete { model, id } => delete(&model, &id, db, out)?,
+        ParsedCommand::Scan { model } => scan(&model, db, out)?,
+        ParsedCommand::Query {
+            model,
+            filter,
+            projection,
+            words,
+        } => run_query(
+            "query",
+            &model,
+            [filter.as_deref(), projection.as_deref()],
+            &words,
+            db,
+            out,
+        )?,
+        ParsedCommand::Count { model, filter } => {
             run_query(
                 "count",
                 &model,
@@ -473,61 +338,45 @@ fn response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<b
                 out,
             )?;
         }
-        commands::Command::Explain { model, filter } => {
+        ParsedCommand::Explain { model, filter } => {
             run_query("explain", &model, [Some(&filter), None], NO_WORDS, db, out)?;
         }
-        commands::Command::Aggregate {
+        ParsedCommand::Aggregate {
             model,
             pipeline,
             explain,
-        } => match explain.as_deref() {
-            None => run_aggregate(&model, &pipeline, false, db, out)?,
-            Some("explain") => run_aggregate(&model, &pipeline, true, db, out)?,
-            Some(_) => {
-                return Err(ReplError::Input(String::from(
-                    "wrong arguments for aggregate",
-                )));
-            }
-        },
-        commands::Command::UpdateMany {
+        } => run_aggregate(&model, &pipeline, explain, db, out)?,
+        ParsedCommand::UpdateMany {
             model,
             filter,
             update,
-        } => run_write(
-            "update-many",
-            &model,
-            [Some(&filter), Some(&update)],
-            0,
-            db,
-            out,
-        )?,
-        commands::Command::UpdateOne {
+        } => run_write("update-many", &model, &filter, Some(&update), db, out)?,
+        ParsedCommand::UpdateOne {
             model,
             filter,
             update,
-        } => run_write(
-            "update-one",
-            &model,
-            [Some(&filter), Some(&update)],
-            0,
-            db,
-            out,
-        )?,
-        commands::Command::DeleteMany { model, filter } => {
-            run_write("delete-many", &model, [Some(&filter), None], 0, db, out)?;
+        } => run_write("update-one", &model, &filter, Some(&update), db, out)?,
+        ParsedCommand::DeleteMany { model, filter } => {
+            run_write("delete-many", &model, &filter, None, db, out)?;
         }
-        cmd @ (commands::Command::CreateIndex { .. }
-        | commands::Command::DropIndex { .. }
-        | commands::Command::Indexes { .. }) => index_command(cmd, db, out)?,
-        cmd @ (commands::Command::Begin | commands::Command::Commit | commands::Command::Abort) => {
-            transaction_command(&cmd, db, out)?;
+        ParsedCommand::CreateIndex {
+            model,
+            name,
+            fields,
+            unique,
+        } => create_index(&model, &name, &fields, unique, db, out)?,
+        ParsedCommand::DropIndex { model, name } => {
+            db.drop_index(&model, &name)?;
+            writeln!(out, "OK")?;
         }
-        commands::Command::Verify => verify(db, out)?,
-        commands::Command::Checkpoint => checkpoint(db, out)?,
-        commands::Command::Stats => stats(db, out)?,
-        commands::Command::Exit => {
-            return Ok(true);
-        }
+        ParsedCommand::Indexes { model } => list_indexes(&model, db, out)?,
+        ParsedCommand::Begin => transaction(db, Database::begin, out)?,
+        ParsedCommand::Commit => transaction(db, Database::commit, out)?,
+        ParsedCommand::Abort => transaction(db, Database::abort, out)?,
+        ParsedCommand::Verify => verify(db, out)?,
+        ParsedCommand::Checkpoint => checkpoint(db, out)?,
+        ParsedCommand::Stats => stats(db, out)?,
+        ParsedCommand::Exit => return Ok(true),
     }
 
     Ok(false)
@@ -557,77 +406,39 @@ fn delete(model: &str, id: &str, db: &mut Database, out: &mut impl Write) -> Rep
     Ok(())
 }
 
-/// Runs `begin`, `commit` or `abort`.
-fn transaction_command(
-    command: &commands::Command,
+/// Runs `begin`, `commit` or `abort` (`step`) and prints `OK`.
+fn transaction(
     db: &mut Database,
+    step: fn(&mut Database) -> Result<(), CatalogError>,
     out: &mut impl Write,
 ) -> ReplResult<()> {
-    match command {
-        commands::Command::Begin => db.begin()?,
-        commands::Command::Commit => db.commit()?,
-        commands::Command::Abort => db.abort()?,
-        _ => return Err(ReplError::Input(String::from("not a transaction command"))),
-    }
+    step(db)?;
     writeln!(out, "OK")?;
     Ok(())
 }
 
-/// Runs `create-index`, `drop-index` or `indexes`.
-fn index_command(
-    command: commands::Command,
-    db: &mut Database,
-    out: &mut impl Write,
-) -> ReplResult<()> {
-    match command {
-        commands::Command::CreateIndex {
-            model,
-            name,
-            fields,
-            unique,
-        } => create_index(&model, &name, &fields, unique.as_deref(), db, out),
-        commands::Command::DropIndex { model, name } => {
-            db.drop_index(&model, &name)?;
-            writeln!(out, "OK")?;
-            Ok(())
-        }
-        commands::Command::Indexes { model } => {
-            db.indexes(&model, |ix| {
-                let fields = serde_json::to_string(&ix.fields().collect::<Vec<_>>())
-                    .map_err(|e| CatalogError::Document(DocumentError::Json(e)))?;
-                let kind = if ix.unique() { "unique" } else { "non-unique" };
-                writeln!(out, "{} {fields} {kind}", ix.name())
-                    .map_err(|e| CatalogError::Document(DocumentError::from(e)))
-            })?;
-            Ok(())
-        }
-        _ => Err(ReplError::Input(String::from("not an index command"))),
-    }
+/// Prints the indexes of `model`: name, fields and unique or non-unique.
+fn list_indexes(model: &str, db: &Database, out: &mut impl Write) -> ReplResult<()> {
+    db.indexes(model, |ix| {
+        let fields = serde_json::to_string(&ix.fields().collect::<Vec<_>>())
+            .map_err(|e| CatalogError::Document(DocumentError::Json(e)))?;
+        let kind = if ix.unique() { "unique" } else { "non-unique" };
+        writeln!(out, "{} {fields} {kind}", ix.name())
+            .map_err(|e| CatalogError::Document(DocumentError::from(e)))
+    })?;
+    Ok(())
 }
 
-/// Creates an index from a JSON array of paths and the optional word `unique`.
+/// Creates an index from a JSON array of paths.
 fn create_index(
     model: &str,
     name: &str,
     fields: &str,
-    unique: Option<&str>,
+    unique: bool,
     db: &mut Database,
     out: &mut impl Write,
 ) -> ReplResult<()> {
-    let unique = match unique {
-        None => false,
-        Some("unique") => true,
-        Some(other) => {
-            return Err(ReplError::Input(format!(
-                "unknown option '{other}', expected 'unique'"
-            )));
-        }
-    };
-    let paths: Vec<&str> = serde_json::from_str(fields).map_err(|e| {
-        ReplError::Input(format!(
-            "fields must be a JSON array of strings, like [\"a\",\"b.c\"]: {e}"
-        ))
-    })?;
+    let paths = cli::parse_index_fields(fields)?;
     db.create_index(model, name, &paths, unique)?;
     writeln!(out, "OK")?;
     Ok(())
