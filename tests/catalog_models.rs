@@ -8,6 +8,7 @@ mod db;
 use anyhow::{Context, ensure};
 use db::{PAGE_SIZE, new_pager, page_size, temp_db};
 use storage_engine_rs::catalog::{CatalogError, Database};
+use storage_engine_rs::document::{DocumentBuilder, DocumentRef, Uuid, Value, json};
 use storage_engine_rs::storage::btree::BTree;
 use storage_engine_rs::storage::pager::disk::PagerOptions;
 use storage_engine_rs::storage::pager::types::PageId;
@@ -291,6 +292,118 @@ fn a_drop_persists_across_reopen() -> anyhow::Result<()> {
     let db = Database::open(&path)?;
     let names: Vec<String> = listing(&db)?.into_iter().map(|(n, _, _)| n).collect();
     ensure!(names == ["b"], "{names:?}");
+    db.verify()?;
+    Ok(())
+}
+
+/// The schema of a model as the text of its stored object.
+fn schema_text(db: &Database, name: &str) -> anyhow::Result<Option<String>> {
+    let mut found = None;
+    db.models(|n, d| {
+        if n.to_string() == name {
+            found = Some(d.schema.map(|s| Value::Object(s).to_string()));
+        }
+        Ok(())
+    })?;
+    found.with_context(|| format!("model {name} not listed"))
+}
+
+fn doc_bytes(text: &str) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    json::parse(text, &mut out)?;
+    Ok(out)
+}
+
+#[test]
+fn create_model_with_stores_the_same_schema_as_the_json_path() -> anyhow::Result<()> {
+    let (_dir, path) = temp_db()?;
+    let mut db = new_db(&path)?;
+    let text = r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}"#;
+    let bytes = doc_bytes(text)?;
+    let schema = DocumentRef::parse(&bytes)?;
+
+    db.create_model("viajson", Some(text))?;
+    db.create_model_with("viadoc", Some(schema.root()))?;
+    db.create_model_with("plain", None)?;
+
+    let (a, b) = (schema_text(&db, "viajson")?, schema_text(&db, "viadoc")?);
+    ensure!(a.is_some() && a == b, "{a:?} vs {b:?}");
+    ensure!(schema_text(&db, "plain")?.is_none());
+    db.verify()?;
+
+    // The schema is enforced: a document without `name` is rejected.
+    let id = Uuid::now_v7()?;
+    let mut bad = Vec::new();
+    let mut builder = DocumentBuilder::new(&mut bad);
+    builder.key("_id")?;
+    builder.uuid(id)?;
+    builder.finish()?;
+    ensure!(matches!(
+        db.insert("viadoc", id, &bad),
+        Err(CatalogError::Validation { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn create_model_with_failures_leave_no_trace() -> anyhow::Result<()> {
+    let (_dir, path) = temp_db()?;
+    let mut db = new_db(&path)?;
+    db.create_model("users", None)?;
+    let pages = db.engine().pager().page_count();
+    let wal = db.engine().pager().wal().end();
+
+    let bogus = doc_bytes(r#"{"bogus":1}"#)?;
+    let array_root = doc_bytes(r#"{"type":"array"}"#)?;
+    let ok = doc_bytes(r#"{"type":"object"}"#)?;
+    let long = "a".repeat(65);
+    let bogus = DocumentRef::parse(&bogus)?.root();
+    let array_root = DocumentRef::parse(&array_root)?.root();
+    let ok = DocumentRef::parse(&ok)?.root();
+
+    ensure!(matches!(
+        db.create_model_with("fresh", Some(bogus)),
+        Err(CatalogError::InvalidSchema { .. })
+    ));
+    ensure!(matches!(
+        db.create_model_with("fresh", Some(array_root)),
+        Err(CatalogError::InvalidSchema { .. })
+    ));
+    ensure!(matches!(
+        db.create_model_with("users", Some(ok)),
+        Err(CatalogError::ModelExists)
+    ));
+    ensure!(matches!(
+        db.create_model_with("1bad", None),
+        Err(CatalogError::InvalidName(_))
+    ));
+    ensure!(matches!(
+        db.create_model_with(&long, None),
+        Err(CatalogError::InvalidName(_))
+    ));
+    ensure!(db.engine().pager().page_count() == pages);
+    ensure!(db.engine().pager().wal().end() == wal);
+    ensure!(listing(&db)?.len() == 1);
+    db.verify()?;
+    Ok(())
+}
+
+#[test]
+fn create_model_with_joins_a_transaction() -> anyhow::Result<()> {
+    let (_dir, path) = temp_db()?;
+    let mut db = new_db(&path)?;
+    let bytes = doc_bytes(r#"{"type":"object"}"#)?;
+    let schema = DocumentRef::parse(&bytes)?.root();
+
+    db.begin()?;
+    db.create_model_with("gone", Some(schema))?;
+    db.abort()?;
+    ensure!(listing(&db)?.is_empty());
+
+    db.begin()?;
+    db.create_model_with("kept", Some(schema))?;
+    db.commit()?;
+    ensure!(listing(&db)?.len() == 1);
     db.verify()?;
     Ok(())
 }

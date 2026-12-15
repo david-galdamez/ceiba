@@ -387,7 +387,7 @@ fn killed_inside_a_transaction_loses_it() -> anyhow::Result<()> {
     let db = dir.path().join("repl.db");
     run_repl(&db, "create-model m\nexit\n")?;
     let (mut child, stdin, _stdout) =
-        spawn_until(&db, b"begin\ninsert m {\"a\":1}\ncount m\n", "1\n")?;
+        spawn_until(&db, b"begin\ninsert m {\"a\":1}\ncount m\n", "$ 1\n")?;
     child.kill()?;
     child.wait()?;
     drop(stdin);
@@ -401,8 +401,11 @@ fn killed_after_commit_keeps_the_transaction() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("repl.db");
     run_repl(&db, "create-model m\nexit\n")?;
-    let (mut child, stdin, _stdout) =
-        spawn_until(&db, b"begin\ninsert m {\"a\":1}\ncommit\ncount m\n", "1\n")?;
+    let (mut child, stdin, _stdout) = spawn_until(
+        &db,
+        b"begin\ninsert m {\"a\":1}\ncommit\ncount m\n",
+        "$ 1\n",
+    )?;
     child.kill()?;
     child.wait()?;
     drop(stdin);

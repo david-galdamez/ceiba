@@ -16,13 +16,14 @@ use crate::catalog::descriptor::{self, Descriptor, IndexFields, IndexInput};
 use crate::catalog::error::CatalogError;
 use crate::catalog::indexing::{backfill, maintain, verify_indexes};
 use crate::catalog::name::ModelName;
-use crate::catalog::schema::validate;
+use crate::catalog::schema::{check_schema, validate};
 use crate::document::{ArrayRef, DocumentRef, ObjectRef, Uuid};
 use crate::index::spec::{IndexRef, MAX_INDEXES, validate_spec};
 use crate::storage::btree::{BTree, BTreeEngine, BTreeScan, TreeStats, verify_file};
 use crate::storage::engine::{Direction, EngineCursor, StorageEngine};
 use crate::storage::pager::disk::{Pager, PagerOptions};
 use crate::storage::pager::error::PagerError;
+use crate::storage::pager::types::PageId;
 
 /// A database file: the engine and the root of the catalog tree.
 #[derive(Debug)]
@@ -236,6 +237,9 @@ impl Database {
     /// as one pager operation. Any error aborts it, so the file is left as it
     /// was (same page count, nothing logged). Does not sync.
     ///
+    /// `schema_json` is the validation schema as JSON text. A caller that
+    /// already holds the schema as a document uses
+    /// [`Database::create_model_with`].
     ///
     /// Joins an open transaction ([`Database::begin`]) and commits with it;
     /// without one it is autocommit, one WAL record per call.
@@ -250,6 +254,41 @@ impl Database {
         name: &str,
         schema_json: Option<&str>,
     ) -> Result<(), CatalogError> {
+        self.create_model_encoded(name, |root, buf| {
+            descriptor::encode(root, schema_json, &[], buf)
+        })
+    }
+
+    /// Like [`Database::create_model`], but the schema is already a document
+    /// object (the server receives it that way, ADR 0018), so it is not
+    /// serialized to JSON text and parsed again. The schema is checked
+    /// ([`check_schema`]) before anything is written.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::create_model`], except for the JSON errors:
+    /// [`CatalogError::InvalidSchema`] if `schema` breaks ADR 0011, and
+    /// [`CatalogError::Document`] if the descriptor would be too deep.
+    pub fn create_model_with(
+        &mut self,
+        name: &str,
+        schema: Option<ObjectRef<'_>>,
+    ) -> Result<(), CatalogError> {
+        if let Some(schema) = schema {
+            check_schema(schema)?;
+        }
+        self.create_model_encoded(name, |root, buf| {
+            descriptor::encode_stored(root, schema, &[], buf)
+        })
+    }
+
+    /// The part shared by the two `create_model` entry points: `encode`
+    /// writes the descriptor for the new tree's root.
+    fn create_model_encoded(
+        &mut self,
+        name: &str,
+        encode: impl FnOnce(PageId, &mut Vec<u8>) -> Result<usize, CatalogError>,
+    ) -> Result<(), CatalogError> {
         let name = ModelName::parse(name)?;
         let catalog = self.catalog;
         self.engine.pager_mut().atomic(|p| {
@@ -259,7 +298,7 @@ impl Database {
             }
             let tree = BTree::create(p)?;
             buf.clear();
-            descriptor::encode(tree.root(), schema_json, &[], &mut buf)?;
+            encode(tree.root(), &mut buf)?;
             catalog.put(p, name.as_bytes(), &buf)?;
             Ok(())
         })
