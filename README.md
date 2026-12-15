@@ -242,7 +242,8 @@ implementations (for example an LSM-Tree) can be tried later.
 | 9     | [ACID transactions: multi-document, serializable, one database-level lock](docs/roadmap/phase-9-transactions.md) | Done        |
 | 10    | [Aggregation pipeline: $match, $project, $sort, $skip, $limit, $count, $group](docs/roadmap/phase-10-aggregation.md) | Done |
 | 11    | [Async TCP server (tokio), binary wire protocol, separate client binary](docs/roadmap/phase-11-server.md) | Done |
-| 12    | Vector tables with an approximate nearest-neighbor index (e.g. HNSW)      | Future      |
+| 12    | [MVCC readers: snapshot reads that do not block the single writer](docs/roadmap/phase-12-mvcc-readers.md) | In progress |
+| 13    | Vector tables with an approximate nearest-neighbor index (e.g. HNSW)      | Future      |
 
 ## Getting started
 
