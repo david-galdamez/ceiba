@@ -4,7 +4,7 @@
 //! client's read buffer, so it must be dropped before the next call.
 //!
 //! The streaming requests (`Find`, `Aggregate`, `ListModels`, `ListIndexes`)
-//! are in `cursor`. The transaction requests are added by a later step.
+//! are in `cursor`.
 
 use super::{Client, ClientError};
 use crate::document::{DocumentRef, Uuid};
@@ -57,6 +57,37 @@ impl Client {
             Response::Info(doc) => Ok(doc),
             other => Err(unexpected("Info", &other)),
         }
+    }
+
+    /// Opens a transaction. The server holds the database lock for this
+    /// connection until [`Client::commit`] or [`Client::abort`], so no other
+    /// connection can run anything meanwhile (ADR 0015, ADR 0017).
+    ///
+    /// # Errors
+    /// Any error of [`Client::call`]; `Server` with `TransactionInProgress`,
+    /// `TransactionTimedOut` (send [`Client::abort`] first) or the retryable
+    /// `LockTimeout`.
+    pub fn begin(&mut self) -> Result<(), ClientError> {
+        self.call_ok(&Request::Begin)
+    }
+
+    /// Commits the open transaction as one durable record.
+    ///
+    /// # Errors
+    /// Any error of [`Client::call`]; `Server` with `NoTransaction`,
+    /// `TransactionAborted` (the transaction was doomed and is now closed) or
+    /// `TransactionTimedOut`.
+    pub fn commit(&mut self) -> Result<(), ClientError> {
+        self.call_ok(&Request::Commit)
+    }
+
+    /// Aborts the open transaction, doomed or not. After a
+    /// `TransactionTimedOut` error it acknowledges the lost transaction.
+    ///
+    /// # Errors
+    /// Any error of [`Client::call`]; `Server` with `NoTransaction`.
+    pub fn abort(&mut self) -> Result<(), ClientError> {
+        self.call_ok(&Request::Abort)
     }
 
     /// Creates a model, with an optional validation schema (ADR 0011).

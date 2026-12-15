@@ -55,6 +55,10 @@ pub struct ServerConfig {
     /// Time a statement waits for the database lock before it gets the
     /// retryable `LockTimeout` (ADR 0017).
     pub lock_wait: Duration,
+    /// Time an open transaction may wait for its next request. After it the
+    /// server aborts the transaction, releases the lock and answers
+    /// `TransactionTimedOut` until the client sends `Abort` (ADR 0017).
+    pub idle_txn_timeout: Duration,
     /// Size in bytes at which a streamed batch is closed (ADR 0017). It is
     /// announced in `HelloOk`. A batch always holds at least one document, and
     /// a value of 0 is treated as 1.
@@ -65,7 +69,7 @@ pub struct ServerConfig {
 
 impl ServerConfig {
     /// The defaults of ADR 0017: 128 connections, handshake 10 s, frame body
-    /// 30 s, write 30 s, lock wait 5 s, batches of 1 MiB.
+    /// 30 s, write 30 s, lock wait 5 s, idle transaction 30 s, batches of 1 MiB.
     #[must_use]
     pub const fn new(listen: SocketAddr) -> Self {
         Self {
@@ -75,6 +79,7 @@ impl ServerConfig {
             frame_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(30),
             lock_wait: Duration::from_secs(5),
+            idle_txn_timeout: Duration::from_secs(30),
             batch_target: 1024 * 1024,
             fault: None,
         }

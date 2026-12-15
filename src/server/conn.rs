@@ -3,7 +3,11 @@
 //!
 //! Cancel safety: `read_exact` is not cancel-safe, so no read is ever inside a
 //! `select!`. Deadlines wrap a whole frame read with `timeout`, and the
-//! connection is closed when one expires.
+//! connection is closed when one expires. The idle-transaction timeout does
+//! not wrap a read at all: it waits with `TcpStream::peek`, which consumes no
+//! byte, so a timeout cannot cut a header in two. (`readable` is not enough:
+//! its cached readiness can be stale after a read that did not hit
+//! `WouldBlock`.)
 
 use std::time::Duration;
 
@@ -15,7 +19,7 @@ use tracing::{debug, trace};
 
 use super::config::ServerConfig;
 use super::dispatch::{self, Outcome, Route};
-use super::session::{Session, StatementError};
+use super::session::{Session, StatementError, StreamTask};
 use crate::protocol::{
     BodyWriter, ErrorCode, FrameHeader, HEADER_LEN, MAX_FRAME_BODY, MalformedReason, ProtocolError,
     Request, Response, TxnState, opcode,
@@ -41,6 +45,11 @@ enum ConnError {
     Timeout(&'static str),
     #[error("protocol error: {0}")]
     Protocol(#[from] ProtocolError),
+    /// A statement panicked and its error reply is written: the server must
+    /// stop (the session is not borrowed across the reply, so [`serve`] stops
+    /// it).
+    #[error("a statement panicked")]
+    Poisoned,
     /// An error frame was sent; the connection must now close.
     #[error("closed after an error reply")]
     Rejected,
@@ -48,6 +57,9 @@ enum ConnError {
 
 /// The reusable buffers and socket of one connection.
 struct Conn<'a> {
+    /// The `txn_state` that `Error` replies carry; refreshed from the session
+    /// for each request.
+    txn_state: TxnState,
     stream: TcpStream,
     config: &'a ServerConfig,
     /// Holds the body of the current request.
@@ -57,19 +69,24 @@ struct Conn<'a> {
 }
 
 /// Runs a connection until it ends. Errors are logged, never returned.
-pub async fn serve(stream: TcpStream, config: &ServerConfig, session: Session) {
+pub async fn serve(stream: TcpStream, config: &ServerConfig, mut session: Session) {
     let mut conn = Conn {
+        txn_state: TxnState::None,
         stream,
         config,
         read_buf: Vec::new(),
         write_buf: Vec::new(),
     };
-    match conn.run(&session).await {
+    let ended = conn.run(&mut session).await;
+    // Whatever ended the connection, its transaction ends with it.
+    session.close().await;
+    match ended {
         Ok(()) => {}
         Err(ConnError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
             debug!("client disconnected");
         }
         Err(ConnError::Rejected) => debug!("closed after an error reply"),
+        Err(ConnError::Poisoned) => session.stop_server(),
         Err(e) => debug!(error = %e, "connection ended"),
     }
     // Best effort: the peer may already be gone.
@@ -79,6 +96,7 @@ pub async fn serve(stream: TcpStream, config: &ServerConfig, session: Session) {
 /// Sends `TooManyConnections` with request id 0 and closes the connection.
 pub async fn reject_busy(stream: TcpStream, config: &ServerConfig) {
     let mut conn = Conn {
+        txn_state: TxnState::None,
         stream,
         config,
         read_buf: Vec::new(),
@@ -94,17 +112,36 @@ pub async fn reject_busy(stream: TcpStream, config: &ServerConfig) {
 }
 
 impl Conn<'_> {
-    async fn run(&mut self, session: &Session) -> Result<(), ConnError> {
+    async fn run(&mut self, session: &mut Session) -> Result<(), ConnError> {
         self.handshake().await?;
         loop {
-            // No deadline while idle: the frame deadline starts once the
-            // header has arrived. Step 9 adds shutdown handling here, outside
-            // any partial read.
-            let header = self.read_header().await?;
+            // Outside a transaction there is no deadline while idle: the
+            // frame deadline starts once the header has arrived. Step 9 adds
+            // shutdown handling here, outside any partial read.
+            let header = if session.in_transaction() {
+                let mut probe = [0u8; 1];
+                let waited = timeout(self.config.idle_txn_timeout, self.stream.peek(&mut probe));
+                // An I/O error here is for the real read below to report.
+                if waited.await.is_err() {
+                    // Nothing was read, so the stream is still on a frame
+                    // boundary. The session is `Lost` now and holds no lock.
+                    session.expire().await;
+                    continue;
+                }
+                // The client holds the lock, so even a header that stalls
+                // halfway gets a deadline.
+                match timeout(self.config.frame_timeout, self.read_header()).await {
+                    Ok(result) => result?,
+                    Err(_) => return Err(ConnError::Timeout("frame header")),
+                }
+            } else {
+                self.read_header().await?
+            };
             match timeout(self.config.frame_timeout, self.read_body(&header)).await {
                 Ok(result) => result?,
                 Err(_) => return Err(ConnError::Timeout("frame body")),
             }
+            self.txn_state = session.txn_state();
             if session.is_poisoned() {
                 return self.refuse_poisoned(header.request_id).await;
             }
@@ -169,7 +206,11 @@ impl Conn<'_> {
     }
 
     /// Answers one fully read request frame.
-    async fn dispatch(&mut self, header: &FrameHeader, session: &Session) -> Result<(), ConnError> {
+    async fn dispatch(
+        &mut self,
+        header: &FrameHeader,
+        session: &mut Session,
+    ) -> Result<(), ConnError> {
         let id = header.request_id;
         let request = match Request::decode(header.opcode, &self.read_buf) {
             Ok(request) => request,
@@ -185,15 +226,36 @@ impl Conn<'_> {
         trace!(opcode = header.opcode, request_id = id, "request");
         // The request borrows the read buffer, so only its route is kept: a
         // statement decodes the frame again on the blocking thread.
-        match dispatch::route(&request) {
+        let route = dispatch::route(&request);
+        let (begin, abort) = (
+            matches!(request, Request::Begin),
+            matches!(request, Request::Abort),
+        );
+        if session.is_lost() {
+            // Sticky until the client acknowledges with `Abort` (ADR 0017).
+            if abort {
+                session.acknowledge_lost();
+                self.txn_state = TxnState::None;
+                return self.send(id, &Response::Ok).await;
+            }
+            return self
+                .send_error(
+                    id,
+                    ErrorCode::TransactionTimedOut,
+                    "the transaction timed out and was aborted: send Abort",
+                )
+                .await;
+        }
+        match route {
             Route::Ping => self.send(id, &Response::Pong).await,
-            Route::Statement => self.statement(header, session).await,
             Route::Streaming => self.stream(header, session).await,
-            // Step 8 adds the transaction.
-            Route::Transaction => {
-                self.send_error(id, ErrorCode::Internal, "transactions are not implemented")
+            // `Commit` and `Abort` with nothing open need no lock to be
+            // refused. Otherwise they run like any statement.
+            Route::Transaction if !begin && !session.in_transaction() => {
+                self.send_error(id, ErrorCode::NoTransaction, "no transaction is open")
                     .await
             }
+            Route::Statement | Route::Transaction => self.statement(header, session).await,
             Route::Unexpected => {
                 self.send_error(id, ErrorCode::Internal, "unexpected request")
                     .await
@@ -205,7 +267,7 @@ impl Conn<'_> {
     async fn statement(
         &mut self,
         header: &FrameHeader,
-        session: &Session,
+        session: &mut Session,
     ) -> Result<(), ConnError> {
         let id = header.request_id;
         let result = session
@@ -217,7 +279,7 @@ impl Conn<'_> {
                 self.write_out().await?;
                 Self::stop_poisoned(session)
             }
-            Err(e) => self.statement_failed(id, e, session).await,
+            Err(e) => self.statement_failed(id, e).await,
         }
     }
 
@@ -225,17 +287,35 @@ impl Conn<'_> {
     /// this task only writes them, each under the write timeout. When a write
     /// fails the receiver is dropped before waiting for the executor, so its
     /// `blocking_send` fails, the scan stops and the lock is released.
-    async fn stream(&mut self, header: &FrameHeader, session: &Session) -> Result<(), ConnError> {
+    async fn stream(
+        &mut self,
+        header: &FrameHeader,
+        session: &mut Session,
+    ) -> Result<(), ConnError> {
         let id = header.request_id;
-        let (frames, mut queue) = mpsc::channel(STREAM_QUEUE);
+        let (frames, queue) = mpsc::channel(STREAM_QUEUE);
         let (spare_tx, spare_rx) = std::sync::mpsc::channel();
-        let task = match session
+        let started = session
             .stream(header, &mut self.read_buf, frames, spare_rx)
-            .await
-        {
-            Ok(task) => task,
-            Err(e) => return self.statement_failed(id, e, session).await,
-        };
+            .await;
+        match started {
+            Ok(task) => self.pump(task, queue, spare_tx, session, id).await,
+            Err(e) => self.statement_failed(id, e).await,
+        }
+    }
+
+    /// Writes the frames of a running stream, then waits for its thread (which
+    /// hands the transaction lock back, if there is one) and reports how it
+    /// ended. A write error is returned only after the thread has finished, so
+    /// the connection never leaves with the lock still on a blocking thread.
+    async fn pump(
+        &mut self,
+        task: StreamTask,
+        mut queue: mpsc::Receiver<Vec<u8>>,
+        spare_tx: std::sync::mpsc::Sender<Vec<u8>>,
+        session: &mut Session,
+        id: u32,
+    ) -> Result<(), ConnError> {
         let mut written = Ok(());
         while let Some(mut frame) = queue.recv().await {
             written = write_with_timeout(&mut self.stream, self.config.write_timeout, &frame).await;
@@ -253,17 +333,12 @@ impl Conn<'_> {
             Ok(Outcome::Replied) => Ok(()),
             // The `Error(Poisoned)` frame was the last of the stream.
             Ok(Outcome::Fatal) => Self::stop_poisoned(session),
-            Err(e) => self.statement_failed(id, e, session).await,
+            Err(e) => self.statement_failed(id, e).await,
         }
     }
 
     /// Answers a statement that got no reply from the database.
-    async fn statement_failed(
-        &mut self,
-        id: u32,
-        error: StatementError,
-        session: &Session,
-    ) -> Result<(), ConnError> {
+    async fn statement_failed(&mut self, id: u32, error: StatementError) -> Result<(), ConnError> {
         match error {
             StatementError::LockTimeout => {
                 self.send_error(
@@ -276,7 +351,7 @@ impl Conn<'_> {
             StatementError::Panicked => {
                 self.reply_poisoned(id, "a statement panicked: the server is stopping")
                     .await?;
-                Self::stop_poisoned(session)
+                Err(ConnError::Poisoned)
             }
             StatementError::Poisoned => self.refuse_poisoned(id).await,
             StatementError::Cancelled => Err(ConnError::Rejected),
@@ -353,15 +428,15 @@ impl Conn<'_> {
         write_with_timeout(&mut self.stream, self.config.write_timeout, &self.write_buf).await
     }
 
-    /// Sends an `Error` frame. No transaction exists yet, so the state is
-    /// `None`. Messages are fixed text and never hold document values.
+    /// Sends an `Error` frame with the connection's transaction state.
+    /// Messages are fixed text and never hold document values.
     async fn send_error(
         &mut self,
         request_id: u32,
         code: ErrorCode,
         message: &str,
     ) -> Result<(), ConnError> {
-        let response = Response::error(code, TxnState::None, message);
+        let response = Response::error(code, self.txn_state, message);
         self.send(request_id, &response).await
     }
 

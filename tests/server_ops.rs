@@ -12,7 +12,7 @@ use storage_engine_rs::catalog::Database;
 use storage_engine_rs::client::{Client, ClientConfig, ClientError, WriteResult};
 use storage_engine_rs::document::json::{JsonMode, parse_into_mode};
 use storage_engine_rs::document::{DocumentBuilder, DocumentRef, Uuid, Value};
-use storage_engine_rs::protocol::{ErrorCode, FindRequest, Request};
+use storage_engine_rs::protocol::{ErrorCode, FindRequest};
 use storage_engine_rs::query::parse_json;
 use storage_engine_rs::server::{Server, ServerConfig, ServerHandle};
 use storage_engine_rs::storage::pager::disk::PagerOptions;
@@ -267,19 +267,6 @@ fn statement_errors_carry_their_codes() -> anyhow::Result<()> {
     ensure!(server_code(c.insert("v", &DocumentRef::parse(&dup)?))? == ErrorCode::DuplicateKey);
     ensure!(c.count("v", None)? == 1);
     c.verify()?;
-    Ok(())
-}
-
-#[test]
-fn transaction_requests_are_not_served_yet() -> anyhow::Result<()> {
-    let server = TestServer::start(|_| {})?;
-    let mut c = server.client()?;
-    // Step 8 serves these; until then they are an `Internal` error and the
-    // connection stays open.
-    for request in [Request::Begin, Request::Commit, Request::Abort] {
-        ensure!(server_code(c.call(&request))? == ErrorCode::Internal);
-    }
-    c.ping()?;
     Ok(())
 }
 

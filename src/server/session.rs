@@ -1,23 +1,30 @@
 //! The state of one connection that touches the database (ADR 0017): how a
 //! statement gets the shared database, runs on a blocking thread and comes
-//! back.
-//!
-//! Autocommit only for now. Every statement takes the lock, runs and releases
-//! it. Step 8 adds the transaction that keeps the lock between requests: it
-//! changes [`Session::lock`] to keep the guard in the session instead of
-//! dropping it, and nothing else in the connection.
+//! back, and how a transaction keeps the lock between requests.
 //!
 //! The handoff, in order:
 //!
-//! 1. `timeout(lock_wait, lock_owned())` on the async side. A timeout is
+//! 1. Idle: `timeout(lock_wait, lock_owned())` on the async side. A timeout is
 //!    [`StatementError::LockTimeout`] (retryable). The wait is cancel-safe.
+//!    In a transaction the session already holds the guard, so there is no
+//!    wait.
 //! 2. The `OwnedMutexGuard` and the connection's buffers move into
 //!    `spawn_blocking`. A blocking thread can own them, but it cannot borrow
 //!    from the async task (ADR 0017).
-//! 3. The closure runs with `&mut Database`, then drops the guard (the lock is
-//!    free before the reply is written to a slow socket) and returns the
-//!    buffers. A stream does the same, but its closure sends frames to the
-//!    connection while it runs ([`Session::stream`]).
+//! 3. The closure runs with `&mut Database`, then asks the database whether a
+//!    transaction is still open. If not, it drops the guard (the lock is free
+//!    before the reply is written to a slow socket). If so, it hands the guard
+//!    back with the buffers and [`Session::join`] puts it in the session.
+//!    `Begin` is how an Idle session gets there, and `Commit`, `Abort` or a
+//!    commit the engine closed as an abort are how it leaves, so the session
+//!    never second-guesses the engine. A stream does the same, but its closure
+//!    sends frames to the connection while it runs ([`Session::stream`]).
+//!
+//! The session is in one of three states ([`Txn`]): `Idle`, `Open` (it holds
+//! the guard, and remembers whether the transaction is doomed) and `Lost` (the
+//! idle timeout aborted the transaction; sticky until the client sends
+//! `Abort`). The connection ends a transaction with [`Session::close`] when it
+//! ends for any reason.
 //!
 //! A panic in the closure is fatal. The unwind drops the guard, so the lock is
 //! free while the in-memory state of the pager (a half-staged operation, a
@@ -30,6 +37,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use tokio::sync::{Mutex, OwnedMutexGuard, mpsc, watch};
 use tokio::task::{JoinHandle, spawn_blocking};
@@ -37,10 +45,11 @@ use tokio::time::timeout;
 use tracing::{debug, error, warn};
 
 use super::config::{FaultHook, ServerConfig};
+use super::dispatch::is_doomed;
 use super::dispatch::{Outcome, execute_frame};
 use super::stream::{Emitter, execute_stream};
 use crate::catalog::Database;
-use crate::protocol::{FrameHeader, ProtocolError};
+use crate::protocol::{FrameHeader, ProtocolError, TxnState, response_opcode};
 
 /// Why a statement got no reply from the database.
 #[derive(Debug, thiserror::Error)]
@@ -75,8 +84,36 @@ impl Drop for PoisonOnPanic<'_> {
     }
 }
 
-/// The result of a blocking closure and the two buffers it took.
-type Blocking<R> = JoinHandle<(R, Vec<u8>, Vec<u8>)>;
+/// What a blocking closure gives back: its result, the two buffers it took and
+/// the guard, if a transaction is still open.
+#[derive(Debug)]
+struct Done<R> {
+    result: R,
+    body: Vec<u8>,
+    out: Vec<u8>,
+    held: Option<Held>,
+}
+
+/// The lock of an open transaction, and whether it is doomed.
+#[derive(Debug)]
+struct Held {
+    guard: OwnedMutexGuard<Database>,
+    doomed: bool,
+}
+
+type Blocking<R> = JoinHandle<Done<R>>;
+
+/// Where the connection is in the life of a transaction.
+#[derive(Debug)]
+enum Txn {
+    /// No transaction: each statement takes the lock and releases it.
+    Idle,
+    /// A transaction is open and this connection holds the lock.
+    Open(Held),
+    /// The idle timeout aborted the transaction. Every request but `Abort` is
+    /// answered `TransactionTimedOut`.
+    Lost,
+}
 
 /// A stream running on a blocking thread. Finish it with
 /// [`Session::finish_stream`] after the receiver is dropped or drained.
@@ -86,6 +123,7 @@ pub(super) struct StreamTask(Blocking<Result<Outcome, ProtocolError>>);
 /// The database handle and limits of one connection.
 #[derive(Debug)]
 pub(super) struct Session {
+    txn: Txn,
     database: Arc<Mutex<Database>>,
     /// Told to stop when the server is poisoned.
     stop: Arc<watch::Sender<bool>>,
@@ -102,6 +140,7 @@ impl Session {
         config: Arc<ServerConfig>,
     ) -> Self {
         Self {
+            txn: Txn::Idle,
             database,
             stop,
             poisoned,
@@ -122,6 +161,54 @@ impl Session {
         self.stop.send_replace(true);
     }
 
+    /// Whether this connection holds the lock for an open transaction.
+    pub(super) const fn in_transaction(&self) -> bool {
+        matches!(self.txn, Txn::Open(_))
+    }
+
+    /// Whether the idle timeout aborted the transaction and the client has not
+    /// acknowledged it with `Abort`.
+    pub(super) const fn is_lost(&self) -> bool {
+        matches!(self.txn, Txn::Lost)
+    }
+
+    /// The `txn_state` that every error reply carries.
+    pub(super) const fn txn_state(&self) -> TxnState {
+        match &self.txn {
+            Txn::Idle => TxnState::None,
+            Txn::Open(Held { doomed: false, .. }) => TxnState::Open,
+            Txn::Open(Held { doomed: true, .. }) => TxnState::Doomed,
+            Txn::Lost => TxnState::Lost,
+        }
+    }
+
+    /// `Abort` after the idle timeout: the client knows, so the session is
+    /// Idle again.
+    pub(super) fn acknowledge_lost(&mut self) {
+        if self.is_lost() {
+            self.txn = Txn::Idle;
+        }
+    }
+
+    /// The idle timeout: aborts the open transaction, releases the lock and
+    /// moves to `Lost`. Does nothing without a transaction.
+    pub(super) async fn expire(&mut self) {
+        if let Txn::Open(held) = std::mem::replace(&mut self.txn, Txn::Idle) {
+            warn!("idle transaction timed out: aborting it");
+            release(Arc::clone(&self.poisoned), held.guard).await;
+            self.txn = Txn::Lost;
+        }
+    }
+
+    /// The connection ended: aborts the open transaction, if any, and
+    /// releases the lock.
+    pub(super) async fn close(&mut self) {
+        if let Txn::Open(held) = std::mem::replace(&mut self.txn, Txn::Idle) {
+            debug!("connection ended inside a transaction: aborting it");
+            release(Arc::clone(&self.poisoned), held.guard).await;
+        }
+    }
+
     /// Runs the statement in `header`/`read_buf` and leaves the whole reply
     /// frame in `write_buf`. A poisoned pager (`Outcome::Fatal`) poisons the
     /// server too (ADR 0018); the caller stops it after writing the reply.
@@ -129,32 +216,31 @@ impl Session {
     /// # Errors
     /// [`StatementError`]: nothing was written to `write_buf` in that case.
     pub(super) async fn statement(
-        &self,
+        &mut self,
         header: &FrameHeader,
         read_buf: &mut Vec<u8>,
         write_buf: &mut Vec<u8>,
     ) -> Result<Outcome, StatementError> {
         let (opcode, request_id) = (header.opcode, header.request_id);
-        let task = self
-            .spawn(opcode, read_buf, write_buf, move |db, body, out| {
+        let (result, body, out) = self
+            .run(opcode, read_buf, write_buf, move |db, body, out| {
                 execute_frame(db, opcode, request_id, body, out)
             })
             .await?;
-        let (result, body, out) = self.join(task).await?;
         *read_buf = body;
         *write_buf = out;
         Ok(self.note(result?))
     }
 
-    /// Takes the lock and starts the stream of `header` on a blocking thread.
-    /// The thread sends its frames on `frames`; `spare` brings buffers back
-    /// for reuse. The caller must read `frames` and then call
-    /// [`Session::finish_stream`].
+    /// Starts the stream of `header` on a blocking thread, with the lock the
+    /// session holds or takes. The thread sends its frames on `frames`; `spare`
+    /// brings buffers back for reuse. The caller must read `frames` and then
+    /// call [`Session::finish_stream`], which gives the lock back.
     ///
     /// # Errors
     /// [`StatementError`]: nothing was started.
     pub(super) async fn stream(
-        &self,
+        &mut self,
         header: &FrameHeader,
         read_buf: &mut Vec<u8>,
         frames: mpsc::Sender<Vec<u8>>,
@@ -175,12 +261,12 @@ impl Session {
 
     /// Waits for a stream's blocking thread, which ends when it has sent its
     /// last frame or when the receiver is dropped, and takes the request
-    /// buffer back.
+    /// buffer and the lock (inside a transaction) back.
     ///
     /// # Errors
     /// [`StatementError::Panicked`] (the server is poisoned) or `Cancelled`.
     pub(super) async fn finish_stream(
-        &self,
+        &mut self,
         task: StreamTask,
         read_buf: &mut Vec<u8>,
     ) -> Result<Outcome, StatementError> {
@@ -189,54 +275,96 @@ impl Session {
         Ok(self.note(result?))
     }
 
-    /// Takes the lock within `lock_wait`. A poisoned server refuses: another
-    /// statement may have been waiting while one panicked.
-    async fn lock(&self) -> Result<OwnedMutexGuard<Database>, StatementError> {
-        let lock = Arc::clone(&self.database).lock_owned();
-        let Ok(guard) = timeout(self.config.lock_wait, lock).await else {
-            debug!("lock wait timed out");
-            return Err(StatementError::LockTimeout);
-        };
-        if self.is_poisoned() {
-            return Err(StatementError::Poisoned);
-        }
-        Ok(guard)
-    }
-
-    /// Takes the lock, then runs `f` on a blocking thread with the database,
-    /// the request body and the reply buffer. The two buffers move into the
-    /// task and come back with the result (a closure cannot borrow them across
-    /// the thread boundary). The guard drops before the closure returns; a
-    /// panic poisons the server (see the module docs).
+    /// Gets the database, then runs `f` on a blocking thread with it, the
+    /// request body and the reply buffer. Inside a transaction the guard is
+    /// the one the session holds (it moves out of the session until
+    /// [`Session::join`] puts it back); otherwise the lock is taken here. The
+    /// two buffers move into the task and come back with the result (a closure
+    /// cannot borrow them across the thread boundary). A panic poisons the
+    /// server (see the module docs).
     async fn spawn<R: Send + 'static>(
-        &self,
+        &mut self,
         opcode: u8,
         read_buf: &mut Vec<u8>,
         write_buf: &mut Vec<u8>,
         f: impl FnOnce(&mut Database, &[u8], &mut Vec<u8>) -> R + Send + 'static,
     ) -> Result<Blocking<R>, StatementError> {
-        let mut guard = self.lock().await?;
+        let (mut guard, was_doomed, fresh) = if self.in_transaction() {
+            if self.is_poisoned() {
+                return Err(StatementError::Poisoned);
+            }
+            match std::mem::replace(&mut self.txn, Txn::Idle) {
+                Txn::Open(held) => (held.guard, held.doomed, false),
+                _ => return Err(StatementError::Cancelled),
+            }
+        } else {
+            (
+                lock(
+                    Arc::clone(&self.database),
+                    self.config.lock_wait,
+                    &self.poisoned,
+                )
+                .await?,
+                false,
+                true,
+            )
+        };
         let (mut body, mut out) = (std::mem::take(read_buf), std::mem::take(write_buf));
         let poisoned = Arc::clone(&self.poisoned);
         let fault: Option<FaultHook> = self.config.fault.clone();
         Ok(spawn_blocking(move || {
             // Declared after the guard, so it drops first on a panic.
             let _alarm = PoisonOnPanic(&poisoned);
-            abort_leaked_transaction(&mut guard);
+            if fresh {
+                abort_leaked_transaction(&mut guard);
+            }
             if let Some(hook) = &fault {
                 hook.call(opcode, &mut guard);
             }
             let result = f(&mut guard, &body, &mut out);
-            drop(guard);
             body.clear();
-            (result, body, out)
+            // The engine decides: a closed transaction frees the lock here,
+            // before the reply is written.
+            let held = guard.in_transaction().then(|| {
+                // Only a failed write can newly doom a transaction, and a
+                // failed one leaves an error frame in `out`.
+                let doomed = was_doomed || (is_error_frame(&out) && is_doomed(&guard));
+                Held { guard, doomed }
+            });
+            Done {
+                result,
+                body,
+                out,
+                held,
+            }
         }))
     }
 
-    /// Waits for a blocking task. A panic is fatal: see the module docs.
-    async fn join<R>(&self, task: Blocking<R>) -> Result<(R, Vec<u8>, Vec<u8>), StatementError> {
+    /// [`Session::spawn`] and [`Session::join`] in one.
+    async fn run<R: Send + 'static>(
+        &mut self,
+        opcode: u8,
+        read_buf: &mut Vec<u8>,
+        write_buf: &mut Vec<u8>,
+        f: impl FnOnce(&mut Database, &[u8], &mut Vec<u8>) -> R + Send + 'static,
+    ) -> Result<(R, Vec<u8>, Vec<u8>), StatementError> {
+        let task = self.spawn(opcode, read_buf, write_buf, f).await?;
+        self.join(task).await
+    }
+
+    /// Waits for a blocking task and takes back the guard of a transaction
+    /// that is still open. A panic is fatal: see the module docs.
+    async fn join<R>(
+        &mut self,
+        task: Blocking<R>,
+    ) -> Result<(R, Vec<u8>, Vec<u8>), StatementError> {
         match task.await {
-            Ok(done) => Ok(done),
+            Ok(done) => {
+                if let Some(held) = done.held {
+                    self.txn = Txn::Open(held);
+                }
+                Ok((done.result, done.body, done.out))
+            }
             Err(e) if e.is_panic() => {
                 error!("a statement panicked: the in-memory state is not trusted");
                 self.poisoned.store(true, Ordering::SeqCst);
@@ -258,8 +386,49 @@ impl Session {
     }
 }
 
-/// Autocommit never leaves a transaction open, so one found when the lock is
-/// taken is a leak: abort it before the statement runs (ADR 0017).
+/// Takes the lock within `lock_wait`. A poisoned server refuses: another
+/// statement may have been waiting while one panicked. Not a method, so the
+/// future does not borrow the session (its guard is not `Sync`).
+async fn lock(
+    database: Arc<Mutex<Database>>,
+    lock_wait: Duration,
+    poisoned: &AtomicBool,
+) -> Result<OwnedMutexGuard<Database>, StatementError> {
+    let Ok(guard) = timeout(lock_wait, database.lock_owned()).await else {
+        debug!("lock wait timed out");
+        return Err(StatementError::LockTimeout);
+    };
+    if poisoned.load(Ordering::SeqCst) {
+        return Err(StatementError::Poisoned);
+    }
+    Ok(guard)
+}
+
+/// Aborts the transaction of `guard` on a blocking thread and drops the guard.
+async fn release(poisoned: Arc<AtomicBool>, mut guard: OwnedMutexGuard<Database>) {
+    let flag = Arc::clone(&poisoned);
+    let task = spawn_blocking(move || {
+        // Declared after the guard, so it drops first on a panic.
+        let _alarm = PoisonOnPanic(&flag);
+        if guard.in_transaction()
+            && let Err(e) = guard.abort()
+        {
+            error!(error = %e, "aborting the transaction failed");
+        }
+    });
+    if task.await.is_err() {
+        error!("the abort task did not finish: the server is poisoned");
+        poisoned.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Whether `frame` is an `Error` reply.
+fn is_error_frame(frame: &[u8]) -> bool {
+    FrameHeader::decode(frame).is_ok_and(|h| h.opcode == response_opcode::ERROR)
+}
+
+/// A session that takes the lock from Idle never finds a transaction open, so
+/// one found there is a leak: abort it before the statement runs (ADR 0017).
 fn abort_leaked_transaction(db: &mut Database) {
     if db.in_transaction() {
         warn!("a transaction was open when the lock was taken: aborting it");
@@ -313,7 +482,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_statement_runs_and_returns_both_buffers() -> anyhow::Result<()> {
-        let (_dir, s) = session(Duration::from_secs(5))?;
+        let (_dir, mut s) = session(Duration::from_secs(5))?;
         let (mut read, mut write) = (Vec::new(), Vec::new());
         let outcome = s
             .statement(&header(opcode::STATS), &mut read, &mut write)
@@ -333,7 +502,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_held_lock_times_out_and_is_retryable_later() -> anyhow::Result<()> {
-        let (_dir, s) = session(Duration::from_millis(30))?;
+        let (_dir, mut s) = session(Duration::from_millis(30))?;
         let held = Arc::clone(&s.database).lock_owned().await;
         let (mut read, mut write) = (Vec::new(), Vec::new());
         let r = s
@@ -350,19 +519,21 @@ mod tests {
 
     #[tokio::test]
     async fn a_panic_poisons_the_server_and_frees_the_lock() -> anyhow::Result<()> {
-        let (_dir, s) = session(Duration::from_secs(5))?;
+        let (_dir, mut s) = session(Duration::from_secs(5))?;
         let (mut read, mut write) = (Vec::new(), Vec::new());
-        let task = s
-            .spawn(opcode::STATS, &mut read, &mut write, |_, _, _| {
-                std::panic::resume_unwind(Box::new("test panic"))
-            })
-            .await?;
-        // The flag is already set when the lock is free again: nobody can
-        // take the lock and see the half-updated state.
-        let waiter = Arc::clone(&s.database).lock_owned().await;
-        ensure!(s.is_poisoned(), "the flag is set before the lock is freed");
-        drop(waiter);
-        let r = s.join::<()>(task).await;
+        let r = {
+            let task = s
+                .spawn(opcode::STATS, &mut read, &mut write, |_, _, _| {
+                    std::panic::resume_unwind(Box::new("test panic"))
+                })
+                .await?;
+            // The flag is already set when the lock is free again: nobody can
+            // take the lock and see the half-updated state.
+            let waiter = Arc::clone(&s.database).lock_owned().await;
+            ensure!(s.is_poisoned(), "the flag is set before the lock is freed");
+            drop(waiter);
+            s.join::<()>(task).await
+        };
         ensure!(matches!(r, Err(StatementError::Panicked)), "{r:?}");
         // Every later statement is refused, and the lock is not left held.
         let r = s
@@ -377,7 +548,7 @@ mod tests {
     async fn a_fault_hook_runs_under_the_lock_before_the_statement() -> anyhow::Result<()> {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
-        let (_dir, s) = session_with(|c| {
+        let (_dir, mut s) = session_with(|c| {
             c.fault = Some(FaultHook::new(move |op, _| {
                 if let Ok(mut v) = sink.lock() {
                     v.push(op);
@@ -393,13 +564,92 @@ mod tests {
 
     #[tokio::test]
     async fn a_leaked_transaction_is_aborted_when_the_lock_is_taken() -> anyhow::Result<()> {
-        let (_dir, s) = session(Duration::from_secs(5))?;
+        let (_dir, mut s) = session(Duration::from_secs(5))?;
         s.database.lock().await.begin()?;
         ensure!(s.database.lock().await.in_transaction());
         let (mut read, mut write) = (Vec::new(), Vec::new());
         s.statement(&header(opcode::STATS), &mut read, &mut write)
             .await?;
         ensure!(!s.database.lock().await.in_transaction());
+        Ok(())
+    }
+
+    /// Runs the body-less request `op` and returns the `txn_state` byte of an
+    /// error reply, or `None` for any other reply.
+    async fn run(s: &mut Session, op: u8) -> anyhow::Result<Option<TxnState>> {
+        let (mut read, mut write) = (Vec::new(), Vec::new());
+        s.statement(&header(op), &mut read, &mut write).await?;
+        let h = FrameHeader::decode(&write)?;
+        let body = write.get(HEADER_LEN..).context("body")?;
+        Ok(match Response::decode(h.opcode, false, body)? {
+            Response::Error { txn_state, .. } => Some(txn_state),
+            _ => None,
+        })
+    }
+
+    #[tokio::test]
+    async fn begin_keeps_the_lock_until_commit() -> anyhow::Result<()> {
+        let (_dir, mut s) = session(Duration::from_millis(30))?;
+        ensure!(run(&mut s, opcode::BEGIN).await?.is_none());
+        ensure!(s.in_transaction() && s.txn_state() == TxnState::Open);
+        // Held between requests: nobody else can take it.
+        ensure!(s.database.try_lock().is_err());
+        // A statement inside the transaction needs no lock wait.
+        ensure!(run(&mut s, opcode::STATS).await?.is_none());
+        ensure!(s.in_transaction());
+        // A second Begin is the engine's error, and the state is `Open`.
+        ensure!(run(&mut s, opcode::BEGIN).await? == Some(TxnState::Open));
+        ensure!(run(&mut s, opcode::COMMIT).await?.is_none());
+        ensure!(!s.in_transaction() && s.txn_state() == TxnState::None);
+        ensure!(s.database.try_lock().is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_inside_a_transaction_is_refused() -> anyhow::Result<()> {
+        let (_dir, mut s) = session(Duration::from_secs(5))?;
+        run(&mut s, opcode::BEGIN).await?;
+        ensure!(run(&mut s, opcode::CHECKPOINT).await? == Some(TxnState::Open));
+        ensure!(s.in_transaction());
+        ensure!(run(&mut s, opcode::ABORT).await?.is_none());
+        ensure!(s.database.try_lock().is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expire_aborts_and_is_lost_until_acknowledged() -> anyhow::Result<()> {
+        let (_dir, mut s) = session(Duration::from_secs(5))?;
+        run(&mut s, opcode::BEGIN).await?;
+        s.expire().await;
+        ensure!(s.is_lost() && s.txn_state() == TxnState::Lost);
+        ensure!(!s.in_transaction());
+        let db = s.database.try_lock()?;
+        ensure!(!db.in_transaction());
+        drop(db);
+        // `expire` does nothing without a transaction.
+        s.acknowledge_lost();
+        ensure!(!s.is_lost());
+        s.expire().await;
+        ensure!(!s.is_lost());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn close_aborts_and_frees_the_lock() -> anyhow::Result<()> {
+        let (_dir, mut s) = session(Duration::from_secs(5))?;
+        run(&mut s, opcode::BEGIN).await?;
+        s.close().await;
+        ensure!(!s.in_transaction());
+        ensure!(!s.database.try_lock()?.in_transaction());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_commit_without_a_transaction_has_no_state() -> anyhow::Result<()> {
+        let (_dir, mut s) = session(Duration::from_secs(5))?;
+        // Commit with nothing open, from Idle: the engine's error, no state.
+        ensure!(run(&mut s, opcode::COMMIT).await? == Some(TxnState::None));
+        ensure!(!s.in_transaction());
         Ok(())
     }
 }

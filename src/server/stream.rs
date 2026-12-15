@@ -27,11 +27,13 @@ use std::sync::mpsc::Receiver;
 
 use tokio::sync::mpsc::Sender;
 
-use super::dispatch::{ExecError, Outcome, begin_frame, finish_frame, write_error, write_text};
+use super::dispatch::{
+    ExecError, Outcome, begin_frame, error_state, finish_frame, write_error, write_text,
+};
 use crate::catalog::{CatalogError, Database};
 use crate::document::{DocumentBuilder, Value};
 use crate::protocol::{
-    BodyWriter, ErrorCode, HEADER_LEN, MAX_FRAME_BODY, ProtocolError, Request, Response,
+    BodyWriter, ErrorCode, HEADER_LEN, MAX_FRAME_BODY, ProtocolError, Request, Response, TxnState,
     response_opcode,
 };
 use crate::query::exec::{self, FindOptions};
@@ -145,7 +147,11 @@ impl Emitter {
 
     /// Sends the end of the stream: the last batch and `Done`, or the batches
     /// and an `Error`. Does nothing when the receiver is gone.
-    fn finish(&mut self, result: Result<Ending, ExecError>) -> Result<Outcome, ProtocolError> {
+    fn finish(
+        &mut self,
+        result: Result<Ending, ExecError>,
+        state: TxnState,
+    ) -> Result<Outcome, ProtocolError> {
         let result = self
             .fault
             .take()
@@ -167,7 +173,7 @@ impl Emitter {
                 self.flush(true);
                 let code = e.code();
                 let mut buf = self.buffer();
-                write_error(&mut buf, self.request_id, code, &e)?;
+                write_error(&mut buf, self.request_id, code, state, &e)?;
                 self.send(buf);
                 Ok(if code == ErrorCode::Poisoned {
                     Outcome::Fatal
@@ -250,7 +256,11 @@ pub(super) fn execute_stream(
 ) -> Result<Outcome, ProtocolError> {
     let request = Request::decode(opcode, body)?;
     let result = run(db, &request, emitter);
-    emitter.finish(result)
+    let state = result
+        .as_ref()
+        .err()
+        .map_or(TxnState::None, |e| error_state(db, e.code()));
+    emitter.finish(result, state)
 }
 
 fn run(db: &Database, request: &Request<'_>, em: &mut Emitter) -> Result<Ending, ExecError> {
@@ -408,7 +418,7 @@ mod tests {
         for i in 0..n {
             ensure!(em.push(&doc(i)?).is_continue());
         }
-        em.finish(end)?;
+        em.finish(end, TxnState::None)?;
         drop(em);
         let mut seen = Vec::new();
         while let Ok(frame) = rx.try_recv() {
@@ -502,7 +512,7 @@ mod tests {
         ensure!(em.push(&doc(2)?).is_break());
         ensure!(em.push(&doc(3)?).is_break());
         // Finishing sends nothing and does not panic or block.
-        em.finish(Ok(Ending::Done))?;
+        em.finish(Ok(Ending::Done), TxnState::None)?;
         Ok(())
     }
 
@@ -514,7 +524,7 @@ mod tests {
         let mut em = Emitter::new(tx, spare_rx, 9, 1);
         ensure!(em.current.capacity() >= 4096, "the spare buffer is reused");
         ensure!(em.push(&doc(0)?).is_continue());
-        em.finish(Ok(Ending::Done))?;
+        em.finish(Ok(Ending::Done), TxnState::None)?;
         let first = rx.try_recv()?;
         ensure!(matches!(decode(&first)?, Seen::Batch { more: false, .. }));
         Ok(())

@@ -8,9 +8,10 @@
 //! (ADR 0012).
 //!
 //! Streaming requests (`Find`, `Aggregate`, `ListModels`, `ListIndexes`) are
-//! served by `stream`, and transactions (`Begin`, `Commit`, `Abort`) are not
-//! served here. [`route`] tells the connection which path a request takes;
-//! step 8 of phase 11 fills in the transactions.
+//! served by `stream`. `Begin`, `Commit` and `Abort` run here like any other
+//! statement; the session decides from `Database::in_transaction` whether it
+//! keeps the lock afterwards. [`route`] tells the connection which path a
+//! request takes.
 
 use std::fmt::{self, Display, Write as _};
 
@@ -42,7 +43,8 @@ pub(super) enum Route {
     Statement,
     /// A request that streams batches (`stream`).
     Streaming,
-    /// `Begin`, `Commit` or `Abort` (step 8).
+    /// `Begin`, `Commit` or `Abort`: statements that change what the session
+    /// holds.
     Transaction,
     /// Anything else after the handshake (`Hello`).
     Unexpected,
@@ -194,7 +196,7 @@ pub(super) fn execute(
         Ok(()) => Ok(Outcome::Replied),
         Err(e) => {
             let code = e.code();
-            write_error(out, request_id, code, &e)?;
+            write_error(out, request_id, code, error_state(db, code), &e)?;
             Ok(if code == ErrorCode::Poisoned {
                 Outcome::Fatal
             } else {
@@ -204,19 +206,48 @@ pub(super) fn execute(
     }
 }
 
-/// Writes an `Error` frame into `out` (cleared first). Autocommit has no
-/// transaction, so the state is `None`.
+/// The `txn_state` of an error reply for `code`, read after the statement
+/// failed: `None` with no open transaction, `Doomed` if the transaction cannot
+/// commit (ADR 0015), else `Open`.
+pub(super) fn error_state(db: &Database, code: ErrorCode) -> TxnState {
+    if !db.in_transaction() {
+        TxnState::None
+    } else if code == ErrorCode::TransactionAborted || is_doomed(db) {
+        TxnState::Doomed
+    } else {
+        TxnState::Open
+    }
+}
+
+/// Whether the open transaction is doomed. The pager keeps the flag private,
+/// so this reads the catalog root page: a doomed transaction refuses every
+/// read with `TransactionAborted` (ADR 0015). Costs one page read, so callers
+/// use it only after a failure.
+pub(super) fn is_doomed(db: &Database) -> bool {
+    let pager = db.engine().pager();
+    let Some(root) = pager.catalog_root() else {
+        return false;
+    };
+    let mut page = vec![0u8; pager.page_size().as_usize()];
+    matches!(
+        pager.read_page(root, &mut page),
+        Err(PagerError::TransactionAborted)
+    )
+}
+
+/// Writes an `Error` frame into `out` (cleared first) that reports `state`.
 pub(super) fn write_error(
     out: &mut Vec<u8>,
     request_id: u32,
     code: ErrorCode,
+    state: TxnState,
     message: &dyn Display,
 ) -> Result<(), ProtocolError> {
     begin_frame(out);
     let mut w = BodyWriter::new(out);
     w.u16(code.to_u16());
     w.bool(code.retryable());
-    w.u8(TxnState::None.to_u8());
+    w.u8(state.to_u8());
     write_text(out, message)?;
     finish_frame(out, request_id, response_opcode::ERROR, false)
 }
@@ -328,6 +359,18 @@ fn run(db: &mut Database, request: &Request<'_>, out: &mut Vec<u8>) -> Result<u8
             db.replace(model, id, doc.as_bytes())?;
             reply(out, &Response::Ok)
         }
+        Request::Begin => {
+            db.begin()?;
+            reply(out, &Response::Ok)
+        }
+        Request::Commit => {
+            db.commit()?;
+            reply(out, &Response::Ok)
+        }
+        Request::Abort => {
+            db.abort()?;
+            reply(out, &Response::Ok)
+        }
         Request::FindById { model, id } => find_by_id(db, model, *id, out),
         Request::DeleteById { model, id } => {
             let deleted = db.delete(model, *id)?;
@@ -377,10 +420,7 @@ fn run(db: &mut Database, request: &Request<'_>, out: &mut Vec<u8>) -> Result<u8
         | Request::ListModels
         | Request::Find(_)
         | Request::Aggregate { .. }
-        | Request::ListIndexes { .. }
-        | Request::Begin
-        | Request::Commit
-        | Request::Abort => Err(ExecError::Protocol(ProtocolError::UnknownOpcode(
+        | Request::ListIndexes { .. } => Err(ExecError::Protocol(ProtocolError::UnknownOpcode(
             request.opcode(),
         ))),
     }
@@ -806,7 +846,7 @@ mod tests {
     fn a_long_error_text_is_cut_on_a_character_boundary() -> anyhow::Result<()> {
         let long = "é".repeat(MAX_TEXT);
         let mut out = Vec::new();
-        write_error(&mut out, 3, ErrorCode::Internal, &long)?;
+        write_error(&mut out, 3, ErrorCode::Internal, TxnState::None, &long)?;
         let h = FrameHeader::decode(&out)?;
         let body = out.get(HEADER_LEN..).context("body")?;
         let Response::Error { message, .. } = Response::decode(h.opcode, false, body)? else {
