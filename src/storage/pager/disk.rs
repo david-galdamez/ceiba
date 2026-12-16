@@ -18,10 +18,11 @@ use crate::storage::{
         pool::{BufferPool, PoolStats},
         read::PageRead,
         types::{PageId, PageSize},
+        wal_index::WalIndex,
     },
     wal::{
         error::WalError,
-        format::{HEADER_SIZE, encode_record},
+        format::{HEADER_SIZE, encode_record, image_offset},
         log::{SyncMode, Wal, wal_path},
         recovery::{RecoveryReport, recover},
     },
@@ -50,8 +51,9 @@ pub struct PagerOptions {
 /// are kept in a fixed-size buffer pool with CLOCK eviction. The pool is
 /// write-back (no-force for data pages): commit makes an operation durable in
 /// the WAL and installs its pages as dirty frames; the data file is written
-/// only when a dirty frame is evicted or at a checkpoint. Reads never consult
-/// the WAL. With capacity 0 every commit writes straight through.
+/// only when a dirty frame is evicted or at a checkpoint. A read that misses
+/// the pool takes the newest committed image from the WAL through the WAL
+/// index, else the file (ADR 0019). With capacity 0 every commit writes straight through.
 ///
 /// Every change runs inside an atomic operation (ADR 0006): the changed pages
 /// are held in memory and, at commit, written to the WAL as one record and then
@@ -86,6 +88,11 @@ pub struct Pager {
     /// Page cache (ADR 0007). Accessed only with `try_borrow(_mut)`, so
     /// reads can stay `&self`; `Send` but not `Sync`.
     pool: RefCell<BufferPool>,
+    /// Where the newest committed image of each page sits in the WAL (ADR
+    /// 0019). Filled at commit after the WAL fsync, cleared at checkpoint.
+    /// Empty after `create` and `open`: recovery resets the WAL, so the log
+    /// holds no records then. `RefCell` like the pool, until step 5.
+    wal_index: RefCell<WalIndex>,
 }
 
 impl Pager {
@@ -140,6 +147,7 @@ impl Pager {
                 pager_option.page_size.as_usize(),
                 DEFAULT_POOL_CAPACITY,
             )),
+            wal_index: RefCell::new(WalIndex::new()),
         })
     }
 
@@ -217,6 +225,7 @@ impl Pager {
                 file_header.page_size.as_usize(),
                 DEFAULT_POOL_CAPACITY,
             )),
+            wal_index: RefCell::new(WalIndex::new()),
         };
         pager.file.read_exact_at(&mut pager.scratch, 0)?;
 
@@ -351,16 +360,35 @@ impl Pager {
             }
         }
 
+        // Read order (ADR 0019): pool frame, else the newest WAL image from the
+        // index, else the database file. The pool borrow ends before any I/O.
+        {
+            let mut pool = self
+                .pool
+                .try_borrow_mut()
+                .map_err(|_| PagerError::PoolBusy)?;
+            if let Some(frame) = pool.get(page_id) {
+                buffer.copy_from_slice(frame);
+                return Ok(());
+            }
+        }
+        // `latest` is enough: there are no snapshots yet, so the reader always
+        // sees the newest committed image (step 6 switches to `lookup`).
+        let entry = self
+            .wal_index
+            .try_borrow()
+            .map_err(|_| PagerError::PoolBusy)?
+            .latest(page_id);
+        if let Some(entry) = entry {
+            self.wal.read_at(buffer, entry.offset)?;
+        } else {
+            self.file.read_exact_at(buffer, page_offset)?;
+        }
+        verify(page_id, buffer)?;
         let mut pool = self
             .pool
             .try_borrow_mut()
             .map_err(|_| PagerError::PoolBusy)?;
-        if let Some(frame) = pool.get(page_id) {
-            buffer.copy_from_slice(frame);
-            return Ok(());
-        }
-        self.file.read_exact_at(buffer, page_offset)?;
-        verify(page_id, buffer)?;
         pool.insert(page_id, buffer, false, |id, d| self.write_frame(id, d))?;
         Ok(())
     }
@@ -640,6 +668,8 @@ impl Pager {
             self.poisoned = true;
             return Err(e.into());
         }
+        // The WAL holds no records now, so no image can be read through it.
+        self.wal_index.get_mut().clear();
         Ok(())
     }
 
@@ -918,12 +948,23 @@ impl Pager {
 
         // The append writes and fsyncs in one call, so a failure here may be
         // either; it poisons to be safe (a failed fsync cannot be retried).
-        if let Err(e) = self.wal.append(&self.wal_buf, self.sync_mode) {
-            self.poisoned = true;
-            return Err(e.into());
-        }
+        let record_offset = self.wal.end();
+        let lsn = match self.wal.append(&self.wal_buf, self.sync_mode) {
+            Ok(lsn) => lsn,
+            Err(e) => {
+                // Nothing was indexed: the index changes only after the fsync.
+                self.poisoned = true;
+                return Err(e.into());
+            }
+        };
 
-        if let Err(e) = self.apply().and_then(|()| self.install_pool(&op)) {
+        // Commit order (ADR 0019): WAL append + fsync, index entries, file
+        // length, pool frames.
+        if let Err(e) = self
+            .index_images(&op, record_offset, lsn)
+            .and_then(|()| self.apply())
+            .and_then(|()| self.install_pool(&op))
+        {
             self.poisoned = true;
             return Err(e);
         }
@@ -935,6 +976,25 @@ impl Pager {
             self.checkpoint_inner()?;
         }
 
+        Ok(())
+    }
+
+    /// Adds one index entry per image of the record just appended at
+    /// `record_offset` with `lsn`, in the order `encode_record` wrote them
+    /// (the order of `op.dirty`).
+    fn index_images(
+        &mut self,
+        op: &OpState,
+        record_offset: u64,
+        lsn: u64,
+    ) -> Result<(), PagerError> {
+        let page_size = self.page_size();
+        let index = self.wal_index.get_mut();
+        for (i, id) in op.dirty.keys().enumerate() {
+            let offset = image_offset(record_offset, i, page_size)
+                .ok_or(PagerError::Wal(WalError::RecordTooLarge))?;
+            index.insert(*id, lsn, offset)?;
+        }
         Ok(())
     }
 
@@ -962,6 +1022,20 @@ impl Pager {
             pool.insert(*id, image, true, |id, d| self.write_frame(id, d))?;
         }
         Ok(())
+    }
+
+    /// Number of page images in the WAL index: committed images in the WAL
+    /// since the last checkpoint. Zero after `open` and after a checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// - [`PagerError::PoolBusy`] if the index is borrowed (not reachable).
+    pub fn wal_index_len(&self) -> Result<usize, PagerError> {
+        Ok(self
+            .wal_index
+            .try_borrow()
+            .map_err(|_| PagerError::PoolBusy)?
+            .len())
     }
 
     /// Returns a copy of the buffer pool counters.

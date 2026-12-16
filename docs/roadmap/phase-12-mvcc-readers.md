@@ -142,7 +142,7 @@ Each step is one commit on `feat/mvcc-readers`, in order. Each commit passes
 | 0 | ADR and roadmap | ADR 0019 (proposed), this file, README row 12, spike | Ch. 5 (concurrency control, MVCC) | Done |
 | 1 | Read through a trait | `PageRead` trait; read paths take `&dyn PageRead`; `refactor(btree): read pages through a PageRead trait` | Ch. 5 (MVCC) | Done |
 | 2 | WAL index and reader registry | `wal_index.rs`, `readers.rs`, `wal::format::image_offset`; proptests against a naive model; `feat(pager): add the WAL index and the reader registry` | Ch. 5 (MVCC), Ch. 6 | Done |
-| 3 | Index committed images | Commit indexes each image; reads go through the index; write-back stays; `feat(pager): index committed images and read through the index` | Ch. 5 (MVCC) | Planned |
+| 3 | Index committed images | Commit indexes each image; reads go through the index; write-back stays; `feat(pager): index committed images and read through the index` | Ch. 5 (MVCC) | Done |
 | 4 | WAL as write-back store | Eviction drops clean frames; checkpoint writes the database file; `feat(pager): make the WAL the write-back store` | Ch. 5 (checkpoints, buffer management) | Planned |
 | 5 | Shared committed state | `Arc<Shared>`, `std::sync::Mutex`, `Send + Sync`; panic under the pool lock gives `Poisoned`; `refactor(pager): share committed state behind locks` | Ch. 5 (buffer management) | Planned |
 | 6 | Snapshots and deferred checkpoints | `ReadHandle`, `DbSnapshot`, reader registry, `CheckpointBusy`; `feat(pager): add snapshots and defer checkpoints for readers` | Ch. 5 (MVCC, checkpoints) | Planned |

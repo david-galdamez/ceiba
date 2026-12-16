@@ -682,6 +682,9 @@ fn reading_a_corrupted_page_reports_its_id() -> anyhow::Result<()> {
     let mut pager = create_with_pages(&path, 512, 2)?;
     pager.set_pool_capacity(0)?; // a cached page would hide the corruption
     pager.write_page(PageId::new(2), &mut page_with(512, 7)?)?;
+    // The committed image is also in the WAL, and a read prefers it (ADR 0019).
+    // Checkpoint so the read goes to the file that is about to be corrupted.
+    pager.checkpoint()?;
     flip_byte(&path, 1324)?; // byte 300 of page 2
     let mut buf = vec![0u8; 512];
     let err = pager

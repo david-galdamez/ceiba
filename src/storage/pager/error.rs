@@ -160,6 +160,12 @@ pub enum PagerError {
     #[error("buffer pool is busy")]
     PoolBusy,
 
+    /// The WAL index rejected an entry (for example a non-increasing LSN).
+    /// Internal invariant: commit LSNs always increase. Raised after the WAL
+    /// fsync, so the pager is poisoned.
+    #[error("WAL index error: {0}")]
+    WalIndex(#[from] crate::storage::pager::wal_index::WalIndexError),
+
     /// A write was attempted outside an operation. Internal invariant: the
     /// public writers always run inside [`Pager::atomic`](crate::storage::pager::disk::Pager::atomic).
     #[error("No active operation")]

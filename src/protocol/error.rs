@@ -266,6 +266,7 @@ pub const fn classify_pager(e: &PagerError) -> ErrorCode {
         | PagerError::ReservedPage { .. }
         | PagerError::DatabaseFull
         | PagerError::PoolBusy
+        | PagerError::WalIndex(_)
         | PagerError::NoActiveOperation => ErrorCode::Internal,
     }
 }

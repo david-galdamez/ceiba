@@ -70,6 +70,7 @@ fn capacity_zero_reads_the_file_every_time() -> Result<()> {
     pager.set_pool_capacity(0)?;
     let id = new_page(&mut pager, 7)?;
     read(&pager, id)?;
+    pager.checkpoint()?; // reads prefer the WAL image (ADR 0019); make the file the source
     flip_byte(&path, id.offset(pager.page_size()) + 300)?;
     ensure!(matches!(
         read(&pager, id),
