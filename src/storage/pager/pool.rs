@@ -1,8 +1,8 @@
 //! Buffer pool: a fixed-capacity page cache with CLOCK eviction (ADR 0007).
 //!
 //! The pool is pure: it owns page bytes and metadata but does no file I/O.
-//! Dirty pages leave the pool through a `write_back` closure supplied by the
-//! caller, which keeps the pool testable against a model.
+//! Every frame is clean (ADR 0019): the WAL and the database file hold the
+//! committed bytes, so a victim is dropped without a write.
 
 use std::{collections::HashMap, io};
 
@@ -26,7 +26,6 @@ pub struct PoolStats {
 #[derive(Debug, Clone, Copy)]
 struct FrameMeta {
     page: PageId,
-    dirty: bool,
     referenced: bool,
 }
 
@@ -83,24 +82,13 @@ impl BufferPool {
 
     /// Caches `data` for page `id`.
     ///
-    /// If the page is cached its bytes are overwritten in place and
-    /// `dirty` is OR-ed in: a clean refresh never hides unwritten changes.
-    /// Otherwise a free frame is used, or a CLOCK victim is evicted, written
-    /// back first when dirty. If that write-back fails the error is returned,
-    /// the victim stays cached and dirty, and nothing is inserted.
-    /// With capacity 0 a dirty page is written straight through and a clean
-    /// one is ignored.
+    /// If the page is cached its bytes are overwritten in place. Otherwise a
+    /// free frame is used, or a CLOCK victim is evicted (dropped, never
+    /// written). With capacity 0 nothing is cached.
     ///
     /// # Errors
-    /// `InvalidInput` if `data.len() != page_size`; otherwise whatever
-    /// `write_back` returns.
-    pub fn insert(
-        &mut self,
-        id: PageId,
-        data: &[u8],
-        dirty: bool,
-        mut write_back: impl FnMut(PageId, &[u8]) -> io::Result<()>,
-    ) -> io::Result<()> {
+    /// `InvalidInput` if `data.len() != page_size`.
+    pub fn insert(&mut self, id: PageId, data: &[u8]) -> io::Result<()> {
         if data.len() != self.page_size {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -113,21 +101,14 @@ impl BufferPool {
                 .get_mut(range)
                 .ok_or_else(broken)?
                 .copy_from_slice(data);
-            let meta = self.metas.get_mut(idx).ok_or_else(broken)?;
-            meta.dirty |= dirty;
-            meta.referenced = true;
+            self.metas.get_mut(idx).ok_or_else(broken)?.referenced = true;
             return Ok(());
         }
         if self.capacity == 0 {
-            if dirty {
-                write_back(id, data)?;
-                self.stats.write_backs = self.stats.write_backs.saturating_add(1);
-            }
             return Ok(());
         }
         let meta = FrameMeta {
             page: id,
-            dirty,
             referenced: true,
         };
         if self.metas.len() < self.capacity {
@@ -139,11 +120,6 @@ impl BufferPool {
         let victim = self.pick_victim()?;
         let range = self.range(victim).ok_or_else(broken)?;
         let old = *self.metas.get(victim).ok_or_else(broken)?;
-        if old.dirty {
-            let bytes = self.arena.get(range.clone()).ok_or_else(broken)?;
-            write_back(old.page, bytes)?;
-            self.stats.write_backs = self.stats.write_backs.saturating_add(1);
-        }
         self.arena
             .get_mut(range)
             .ok_or_else(broken)?
@@ -186,7 +162,7 @@ impl BufferPool {
     }
 
     #[cfg(test)]
-    /// Drops every frame, dirty or not (callers write back first). Stats are kept.
+    /// Drops every frame. Stats are kept.
     pub fn clear(&mut self) {
         self.arena.clear();
         self.metas.clear();
@@ -224,24 +200,11 @@ mod tests {
         [b; PS]
     }
 
-    type Log = Vec<(PageId, Vec<u8>)>;
-
-    fn recorder(log: &mut Log) -> impl FnMut(PageId, &[u8]) -> io::Result<()> + '_ {
-        |id, d| {
-            log.push((id, d.to_vec()));
-            Ok(())
-        }
-    }
-
-    fn fail(_: PageId, _: &[u8]) -> io::Result<()> {
-        Err(io::Error::other("disk full"))
-    }
-
     #[test]
     fn hit_and_miss_counting() -> Result<()> {
         let mut p = BufferPool::new(PS, 2);
         ensure!(p.get(pid(1)).is_none());
-        p.insert(pid(1), &page(1), false, fail)?;
+        p.insert(pid(1), &page(1))?;
         ensure!(p.get(pid(1)) == Some(&page(1)[..]));
         let s = p.stats();
         ensure!((s.hits, s.misses) == (1, 1));
@@ -251,24 +214,21 @@ mod tests {
     #[test]
     fn wrong_length_is_invalid_input() {
         let mut p = BufferPool::new(PS, 2);
-        let e = p.insert(pid(1), &[0; 3], false, fail).err();
+        let e = p.insert(pid(1), &[0; 3]).err();
         assert_eq!(e.map(|e| e.kind()), Some(io::ErrorKind::InvalidInput));
     }
 
     #[test]
     fn clock_gives_second_chance() -> Result<()> {
-        let mut log = Log::new();
         let mut p = BufferPool::new(PS, 2);
-        p.insert(pid(1), &page(1), true, recorder(&mut log))?;
-        p.insert(pid(2), &page(2), true, recorder(&mut log))?;
+        p.insert(pid(1), &page(1))?;
+        p.insert(pid(2), &page(2))?;
         // Both referenced: the hand clears both and evicts page 1.
-        p.insert(pid(3), &page(3), false, recorder(&mut log))?;
-        ensure!(log == vec![(pid(1), page(1).to_vec())]);
+        p.insert(pid(3), &page(3))?;
         // Page 2 is unreferenced, page 3 is referenced: page 2 goes next.
-        p.insert(pid(4), &page(4), false, recorder(&mut log))?;
-        ensure!(log.len() == 2);
-        ensure!(log.last().map(|e| e.0) == Some(pid(2)));
+        p.insert(pid(4), &page(4))?;
         ensure!(p.get(pid(3)).is_some());
+        ensure!(p.get(pid(4)).is_some());
         ensure!(p.get(pid(1)).is_none() && p.get(pid(2)).is_none());
         ensure!(p.stats().evictions == 2);
         Ok(())
@@ -276,13 +236,12 @@ mod tests {
 
     #[test]
     fn referenced_frame_survives_over_unreferenced() -> Result<()> {
-        let mut log = Log::new();
         let mut p = BufferPool::new(PS, 2);
-        p.insert(pid(1), &page(1), false, recorder(&mut log))?;
-        p.insert(pid(2), &page(2), false, recorder(&mut log))?;
-        p.insert(pid(3), &page(3), false, recorder(&mut log))?; // evicts 1
+        p.insert(pid(1), &page(1))?;
+        p.insert(pid(2), &page(2))?;
+        p.insert(pid(3), &page(3))?; // evicts 1
         p.get(pid(2)); // re-reference 2 (3 is referenced from insert)
-        p.insert(pid(4), &page(4), false, recorder(&mut log))?;
+        p.insert(pid(4), &page(4))?;
         // Both 2 and 3 referenced: hand clears and wraps; victim is the frame
         // under the hand. Either way the newest page is cached.
         ensure!(p.get(pid(4)).is_some());
@@ -291,37 +250,9 @@ mod tests {
     }
 
     #[test]
-    fn dirty_victim_written_once_clean_victim_not() -> Result<()> {
-        let mut log = Log::new();
-        let mut p = BufferPool::new(PS, 1);
-        p.insert(pid(1), &page(1), true, recorder(&mut log))?;
-        p.insert(pid(2), &page(2), false, recorder(&mut log))?;
-        ensure!(log == vec![(pid(1), page(1).to_vec())]);
-        p.insert(pid(3), &page(3), false, recorder(&mut log))?;
-        ensure!(log.len() == 1, "clean victim is not written");
-        ensure!(p.stats().write_backs == 1);
-        Ok(())
-    }
-
-    #[test]
-    fn write_back_error_leaves_state_intact() -> Result<()> {
-        let mut p = BufferPool::new(PS, 1);
-        p.insert(pid(1), &page(1), true, fail)?;
-        ensure!(p.insert(pid(2), &page(2), false, fail).is_err());
-        ensure!(p.get(pid(1)) == Some(&page(1)[..]));
-        ensure!(p.get(pid(2)).is_none());
-        ensure!(p.stats().evictions == 0);
-        ensure!(p.stats().write_backs == 0);
-        Ok(())
-    }
-
-    #[test]
     fn capacity_zero() -> Result<()> {
-        let mut log = Log::new();
         let mut p = BufferPool::new(PS, 0);
-        p.insert(pid(1), &page(1), true, recorder(&mut log))?;
-        p.insert(pid(2), &page(2), false, recorder(&mut log))?;
-        ensure!(log == vec![(pid(1), page(1).to_vec())]);
+        p.insert(pid(1), &page(1))?;
         ensure!(p.get(pid(1)).is_none());
         ensure!(p.len() == 0);
         Ok(())
@@ -330,8 +261,8 @@ mod tests {
     #[test]
     fn capacity_one_replaces() -> Result<()> {
         let mut p = BufferPool::new(PS, 1);
-        p.insert(pid(1), &page(1), false, fail)?;
-        p.insert(pid(2), &page(2), false, fail)?;
+        p.insert(pid(1), &page(1))?;
+        p.insert(pid(2), &page(2))?;
         ensure!(p.get(pid(1)).is_none());
         ensure!(p.get(pid(2)) == Some(&page(2)[..]));
         Ok(())
@@ -340,8 +271,8 @@ mod tests {
     #[test]
     fn overwrite_replaces_bytes_in_place() -> Result<()> {
         let mut p = BufferPool::new(PS, 2);
-        p.insert(pid(1), &page(1), true, fail)?;
-        p.insert(pid(1), &page(9), false, fail)?;
+        p.insert(pid(1), &page(1))?;
+        p.insert(pid(1), &page(9))?;
         ensure!(p.len() == 1);
         ensure!(p.get(pid(1)) == Some(&page(9)[..]));
         p.clear();
@@ -352,11 +283,22 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn eviction_never_counts_a_write_back() -> Result<()> {
+        let mut p = BufferPool::new(PS, 1);
+        for i in 0..5 {
+            p.insert(pid(i), &page(1))?;
+        }
+        ensure!(p.stats().evictions == 4);
+        ensure!(p.stats().write_backs == 0);
+        Ok(())
+    }
+
     #[derive(Debug, Clone)]
     enum Op {
-        /// Read: on a miss, load the disk version (if any) as a clean frame.
+        /// Read a page; a hit must return the latest bytes.
         Get(u32),
-        /// Commit a new version as a dirty frame.
+        /// Commit a new version: the pool caches it as a clean frame.
         Put(u32, u8),
     }
 
@@ -372,40 +314,34 @@ mod tests {
     }
 
     proptest! {
+        /// A cached page always holds its latest version, and the pool never
+        /// exceeds its capacity.
         #[test]
         fn matches_model(cap in 0usize..5, ops in prop::collection::vec(op(), 0..200)) {
             let mut pool = BufferPool::new(PS, cap);
             let mut latest: HashMap<PageId, [u8; PS]> = HashMap::new();
-            let mut disk: HashMap<PageId, Vec<u8>> = HashMap::new();
             for o in ops {
                 match o {
                     Op::Get(i) => {
                         let id = pid(i);
                         if let Some(got) = pool.get(id) {
                             prop_assert_eq!(Some(got), latest.get(&id).map(|p| &p[..]));
-                        } else if let Some(v) = disk.get(&id).cloned() {
-                            pool.insert(id, &v, false, |i, d| {
-                                disk.insert(i, d.to_vec());
-                                Ok(())
-                            }).map_err(|e| io_err(&e))?;
                         }
                     }
                     Op::Put(i, b) => {
                         let bytes = page(b);
-                        pool.insert(pid(i), &bytes, true, |i, d| {
-                            disk.insert(i, d.to_vec());
-                            Ok(())
-                        }).map_err(|e| io_err(&e))?;
+                        pool.insert(pid(i), &bytes).map_err(|e| io_err(&e))?;
                         latest.insert(pid(i), bytes);
                     }
                 }
                 prop_assert!(pool.len() <= cap);
                 for (id, v) in &latest {
-                    let on_disk = disk.get(id).map(Vec::as_slice) == Some(&v[..]);
-                    let cached = pool.get(*id).map(<[u8]>::to_vec);
-                    prop_assert!(on_disk || cached.as_deref() == Some(&v[..]));
+                    if let Some(got) = pool.get(*id) {
+                        prop_assert_eq!(got, &v[..]);
+                    }
                 }
             }
+            prop_assert_eq!(pool.stats().write_backs, 0);
         }
     }
 }

@@ -265,7 +265,6 @@ pub const fn classify_pager(e: &PagerError) -> ErrorCode {
         PagerError::BufferSize { .. }
         | PagerError::ReservedPage { .. }
         | PagerError::DatabaseFull
-        | PagerError::PoolBusy
         | PagerError::WalIndex(_)
         | PagerError::NoActiveOperation => ErrorCode::Internal,
     }
@@ -560,7 +559,6 @@ mod tests {
                 classify_pager(&PagerError::OperationInProgress),
                 C::OperationInProgress,
             ),
-            (classify_pager(&PagerError::PoolBusy), C::Internal),
             // B+Tree.
             (
                 classify_btree(&BTreeError::KeyTooLarge { len: 9, max: 1 }),

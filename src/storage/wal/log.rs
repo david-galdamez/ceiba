@@ -167,6 +167,16 @@ impl Wal {
         Ok(())
     }
 
+    /// Duplicates the WAL file descriptor (`try_clone`), so another owner can
+    /// read images by position while the writer appends (ADR 0019).
+    ///
+    /// # Errors
+    ///
+    /// [`WalError::Io`] if the descriptor cannot be duplicated.
+    pub fn try_clone_file(&self) -> Result<File, WalError> {
+        Ok(self.file.try_clone()?)
+    }
+
     /// Replaces `buf` with the whole file (header included), for `LogReader`.
     ///
     /// # Errors
