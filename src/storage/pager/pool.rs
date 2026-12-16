@@ -17,7 +17,8 @@ pub struct PoolStats {
     pub misses: u64,
     /// Frames reused for another page by CLOCK.
     pub evictions: u64,
-    /// Dirty pages handed to the `write_back` closure.
+    /// Page writes made by checkpoints (ADR 0019). The pager adds them with
+    /// [`BufferPool::count_write_backs`]; eviction never writes.
     pub write_backs: u64,
 }
 
@@ -178,26 +179,10 @@ impl BufferPool {
         Err(broken())
     }
 
-    /// Writes every dirty frame with `write_back` and marks it clean. On error
-    /// it stops and returns it; frames not yet written stay dirty.
-    ///
-    /// # Errors
-    /// The first error returned by `write_back`.
-    pub fn write_back_all(
-        &mut self,
-        mut write_back: impl FnMut(PageId, &[u8]) -> io::Result<()>,
-    ) -> io::Result<()> {
-        for idx in 0..self.metas.len() {
-            let range = self.range(idx).ok_or_else(broken)?;
-            let meta = self.metas.get_mut(idx).ok_or_else(broken)?;
-            if !meta.dirty {
-                continue;
-            }
-            write_back(meta.page, self.arena.get(range).ok_or_else(broken)?)?;
-            meta.dirty = false;
-            self.stats.write_backs = self.stats.write_backs.saturating_add(1);
-        }
-        Ok(())
+    /// Adds `n` to the `write_backs` counter (saturating): the pager reports the
+    /// pages a checkpoint copied into the database file.
+    pub const fn count_write_backs(&mut self, n: u64) {
+        self.stats.write_backs = self.stats.write_backs.saturating_add(n);
     }
 
     #[cfg(test)]
@@ -325,10 +310,8 @@ mod tests {
         ensure!(p.insert(pid(2), &page(2), false, fail).is_err());
         ensure!(p.get(pid(1)) == Some(&page(1)[..]));
         ensure!(p.get(pid(2)).is_none());
-        let mut log = Log::new();
-        p.write_back_all(recorder(&mut log))?;
-        ensure!(log == vec![(pid(1), page(1).to_vec())], "still dirty");
         ensure!(p.stats().evictions == 0);
+        ensure!(p.stats().write_backs == 0);
         Ok(())
     }
 
@@ -355,31 +338,17 @@ mod tests {
     }
 
     #[test]
-    fn overwrite_keeps_dirtiness() -> Result<()> {
-        let mut log = Log::new();
+    fn overwrite_replaces_bytes_in_place() -> Result<()> {
         let mut p = BufferPool::new(PS, 2);
         p.insert(pid(1), &page(1), true, fail)?;
         p.insert(pid(1), &page(9), false, fail)?;
         ensure!(p.len() == 1);
         ensure!(p.get(pid(1)) == Some(&page(9)[..]));
-        p.write_back_all(recorder(&mut log))?;
-        ensure!(log == vec![(pid(1), page(9).to_vec())]);
-        Ok(())
-    }
-
-    #[test]
-    fn write_back_all_marks_clean() -> Result<()> {
-        let mut log = Log::new();
-        let mut p = BufferPool::new(PS, 3);
-        p.insert(pid(1), &page(1), true, fail)?;
-        p.insert(pid(2), &page(2), false, fail)?;
-        p.write_back_all(recorder(&mut log))?;
-        ensure!(log.len() == 1);
-        p.write_back_all(recorder(&mut log))?;
-        ensure!(log.len() == 1);
         p.clear();
         ensure!(p.len() == 0);
         ensure!(p.get(pid(1)).is_none());
+        p.count_write_backs(3);
+        ensure!(p.stats().write_backs == 3);
         Ok(())
     }
 
@@ -389,14 +358,12 @@ mod tests {
         Get(u32),
         /// Commit a new version as a dirty frame.
         Put(u32, u8),
-        WriteBackAll,
     }
 
     fn op() -> impl Strategy<Value = Op> {
         prop_oneof![
             (0u32..8).prop_map(Op::Get),
             (0u32..8, any::<u8>()).prop_map(|(i, b)| Op::Put(i, b)),
-            Just(Op::WriteBackAll),
         ]
     }
 
@@ -430,15 +397,6 @@ mod tests {
                             Ok(())
                         }).map_err(|e| io_err(&e))?;
                         latest.insert(pid(i), bytes);
-                    }
-                    Op::WriteBackAll => {
-                        pool.write_back_all(|i, d| {
-                            disk.insert(i, d.to_vec());
-                            Ok(())
-                        }).map_err(|e| io_err(&e))?;
-                        for (id, v) in &latest {
-                            prop_assert_eq!(disk.get(id).map(Vec::as_slice), Some(&v[..]));
-                        }
                     }
                 }
                 prop_assert!(pool.len() <= cap);

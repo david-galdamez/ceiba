@@ -154,6 +154,7 @@ fn growth_reaches_the_file_only_at_commit() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("t.db");
     let mut pager = new_pager(dir.path(), 1)?;
+    pager.checkpoint()?; // the file only grows at a checkpoint (ADR 0019)
     let len = fs::metadata(&db)?.len();
 
     let aborted = pager.atomic(|p| -> Result<()> {
@@ -173,6 +174,9 @@ fn growth_reaches_the_file_only_at_commit() -> Result<()> {
         ensure!(fs::metadata(&db)?.len() == len);
         Ok(())
     })?;
+    // The WAL holds the commit; only a checkpoint grows the file (ADR 0019).
+    ensure!(fs::metadata(&db)?.len() == len);
+    pager.checkpoint()?;
     ensure!(fs::metadata(&db)?.len() == len + 512);
     Ok(())
 }

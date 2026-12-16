@@ -32,9 +32,10 @@
 //! shrinking stays valid.
 //!
 //! After every operation `check_cheap` compares `page_count` and
-//! `free_page_count`, the file length (`page_count * page_size`) and the file
-//! header on disk with the model. On `Reopen` and at the end, `check_full`
-//! adds `verify_freelist` and reads every page by its state. Written pages
+//! `free_page_count` and the file header with the model. On `Reopen` and at the
+//! end, `check_full` checkpoints, checks the file length (`page_count *
+//! page_size`; only a checkpoint writes the file, ADR 0019), and adds
+//! `verify_freelist` and reads every page by its state. Written pages
 //! are also checked from the raw bytes (invariants I1 to I4 of ADR 0003, a
 //! zeroed free gap), not only through the API.
 //!
@@ -238,8 +239,9 @@ fn read(pager: &Pager, id: u32) -> Result<Vec<u8>, PagerError> {
     Ok(buf)
 }
 
-/// Checks the file header, the counters and the file length.
-fn check_cheap(pager: &Pager, model: &Model, path: &Path) -> anyhow::Result<()> {
+/// Checks the file header and the counters. The file length is checked by
+/// `check_full`: only a checkpoint writes the file (ADR 0019).
+fn check_cheap(pager: &Pager, model: &Model) -> anyhow::Result<()> {
     ensure!(
         pager.page_count() == model.page_count,
         "page_count {} != model {}",
@@ -252,11 +254,6 @@ fn check_cheap(pager: &Pager, model: &Model, path: &Path) -> anyhow::Result<()> 
         pager.free_page_count(),
         model.free.len()
     );
-    let expected_len = u64::from(model.page_count)
-        .checked_mul(u64::try_from(model.page_size)?)
-        .context("file length overflow")?;
-    let len = fs::metadata(path)?.len();
-    ensure!(len == expected_len, "file length {len} != {expected_len}");
     let header = FileHeader::decode(&read(pager, 0)?)?;
     ensure!(
         header == model.expected_header()?,
@@ -312,8 +309,16 @@ fn check_page(pager: &Pager, model: &Model, id: u32) -> anyhow::Result<()> {
 }
 
 /// `check_cheap`, then `verify_freelist`, then every page by its state.
-fn check_full(pager: &Pager, model: &Model, path: &Path) -> anyhow::Result<()> {
-    check_cheap(pager, model, path)?;
+///
+/// Checkpoints first, then checks that the file length is `page_count` pages.
+fn check_full(pager: &mut Pager, model: &Model, path: &Path) -> anyhow::Result<()> {
+    check_cheap(pager, model)?;
+    pager.checkpoint().context("checkpoint")?;
+    let expected_len = u64::from(model.page_count)
+        .checked_mul(u64::try_from(model.page_size)?)
+        .context("file length overflow")?;
+    let len = fs::metadata(path)?.len();
+    ensure!(len == expected_len, "file length {len} != {expected_len}");
     pager.verify_freelist().context("verify_freelist")?;
     for id in 1..model.page_count {
         check_page(pager, model, id)?;
@@ -591,7 +596,7 @@ fn run(page_size: u32, ops: &[Op]) -> anyhow::Result<()> {
     let mut pager = Pager::create(&path, options)?;
     pager.set_sync_mode(SyncMode::Off);
     let mut model = Model::new(page_size)?;
-    check_cheap(&pager, &model, &path)?;
+    check_cheap(&pager, &model)?;
     for (i, op) in ops.iter().enumerate() {
         if matches!(op, Op::Reopen) {
             // Drop first: the file lock refuses a second open of the same path.
@@ -601,9 +606,9 @@ fn run(page_size: u32, ops: &[Op]) -> anyhow::Result<()> {
             pager.set_sync_mode(SyncMode::Off);
         }
         apply(&mut pager, &mut model, &path, op).with_context(|| format!("op {i}: {op:?}"))?;
-        check_cheap(&pager, &model, &path).with_context(|| format!("after op {i}: {op:?}"))?;
+        check_cheap(&pager, &model).with_context(|| format!("after op {i}: {op:?}"))?;
     }
-    check_full(&pager, &model, &path).context("final check")
+    check_full(&mut pager, &model, &path).context("final check")
 }
 
 proptest! {
