@@ -12,5 +12,6 @@ mod op;
 pub mod page;
 mod pool;
 pub use pool::PoolStats;
+pub mod read;
 pub mod slotted;
 pub mod types;

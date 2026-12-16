@@ -23,6 +23,7 @@ use crate::storage::btree::{BTree, BTreeEngine, BTreeScan, TreeStats, verify_fil
 use crate::storage::engine::{Direction, EngineCursor, StorageEngine};
 use crate::storage::pager::disk::{Pager, PagerOptions};
 use crate::storage::pager::error::PagerError;
+use crate::storage::pager::read::PageRead;
 use crate::storage::pager::types::PageId;
 
 /// A database file: the engine and the root of the catalog tree.
@@ -93,7 +94,7 @@ fn bootstrap(pager: &mut Pager) -> Result<BTree, CatalogError> {
 /// Reads the descriptor of `name` from the catalog into `buf` and parses it.
 fn lookup<'b>(
     catalog: BTree,
-    pager: &Pager,
+    pager: &dyn PageRead,
     name: &ModelName<'_>,
     buf: &'b mut Vec<u8>,
 ) -> Result<Descriptor<'b>, CatalogError> {
@@ -575,7 +576,7 @@ impl Database {
     /// Runs `f` with the pager and the tree, schema and indexes of `model`:
     /// the read-only twin of [`Database::write_model`] (ADR 0014, decision
     /// 10). It is not an atomic operation and writes nothing. `f` can open an
-    /// index cursor and look documents up, because both only borrow `&Pager`.
+    /// index cursor and look documents up, because both only borrow `&dyn PageRead`.
     ///
     /// # Errors
     ///
@@ -585,7 +586,7 @@ impl Database {
     pub(crate) fn read_model<R, E>(
         &self,
         model: &str,
-        f: impl FnOnce(&Pager, ModelRef<'_>) -> Result<R, E>,
+        f: impl FnOnce(&dyn PageRead, ModelRef<'_>) -> Result<R, E>,
     ) -> Result<R, E>
     where
         E: From<CatalogError>,

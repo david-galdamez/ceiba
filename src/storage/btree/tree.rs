@@ -6,7 +6,7 @@
 //! pages), so it is also the id of the tree and the catalog can store it.
 //!
 //! The handle does not own the pager. Every operation takes the pager as an
-//! argument: `&Pager` for reads and `&mut Pager` for writes. Many trees share
+//! argument: `&dyn PageRead` for reads and `&mut Pager` for writes. Many trees share
 //! one pager, and the borrow checker keeps writes and reads apart.
 //!
 //! This step has [`BTree::create`], [`BTree::open`], [`BTree::get`],
@@ -41,6 +41,7 @@ use crate::storage::btree::{
     overflow::{free_chain, read_value, write_chain},
     rebalance::rebalance_leaf,
 };
+use crate::storage::pager::read::PageRead;
 use crate::storage::pager::{
     disk::Pager,
     error::PageError,
@@ -251,7 +252,7 @@ impl BTree {
     ///   `page_count`, or is a page that is not a B+Tree node.
     /// - [`BTreeError::Pager`] if the read fails or the checksum is wrong.
     /// - [`BTreeError::Node`] if the node has a corrupt slotted header.
-    pub fn open(pager: &Pager, root: PageId) -> Result<Self, BTreeError> {
+    pub fn open(pager: &dyn PageRead, root: PageId) -> Result<Self, BTreeError> {
         if root.get() == 0 {
             return Err(BTreeError::InvalidRoot {
                 page: root,
@@ -259,7 +260,7 @@ impl BTree {
             });
         }
 
-        if root.get() >= pager.page_count() {
+        if root.get() >= pager.header().page_count {
             return Err(BTreeError::InvalidRoot {
                 page: root,
                 reason: "page is past the end of the file",
@@ -307,7 +308,12 @@ impl BTree {
     ///   that is corrupt: [`BTreeError::CorruptTree`] for a bad chain
     ///   structure, [`BTreeError::Node`] for an overflow page that does not
     ///   decode.
-    pub fn get(self, pager: &Pager, key: &[u8], out: &mut Vec<u8>) -> Result<bool, BTreeError> {
+    pub fn get(
+        self,
+        pager: &dyn PageRead,
+        key: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<bool, BTreeError> {
         let mut buffer = page_buffer(pager);
         // `get` does not need the breadcrumbs.
         let mut path = Path::new(self.root);
@@ -646,7 +652,7 @@ impl BTree {
     /// root is the leaf.
     pub(super) fn descend(
         self,
-        pager: &Pager,
+        pager: &dyn PageRead,
         target: Target<'_>,
         buffer: &mut [u8],
         path: &mut Path,

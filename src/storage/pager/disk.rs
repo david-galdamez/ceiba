@@ -16,6 +16,7 @@ use crate::storage::{
         op::OpState,
         page::{set_page_lsn, stamp_checksum, verify_checksum},
         pool::{BufferPool, PoolStats},
+        read::PageRead,
         types::{PageId, PageSize},
     },
     wal::{
@@ -1074,6 +1075,20 @@ fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     File::open(dir)?.sync_all()
+}
+
+impl PageRead for Pager {
+    fn read_page(&self, page_id: PageId, buffer: &mut [u8]) -> Result<(), PagerError> {
+        Self::read_page(self, page_id, buffer)
+    }
+
+    fn page_size(&self) -> PageSize {
+        Self::page_size(self)
+    }
+
+    fn header(&self) -> FileHeader {
+        self.file_header
+    }
 }
 
 #[cfg(test)]

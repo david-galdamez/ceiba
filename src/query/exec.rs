@@ -28,6 +28,7 @@ use crate::storage::btree::BTree;
 use crate::storage::btree::overflow::read_value;
 use crate::storage::engine::{Direction, EngineCursor};
 use crate::storage::pager::disk::Pager;
+use crate::storage::pager::read::PageRead;
 
 /// Options of [`find`].
 #[derive(Debug, Clone, Copy)]
@@ -194,7 +195,7 @@ fn index_key_id(key: &[u8]) -> Result<[u8; ID_LEN], CatalogError> {
 
 /// Opens the tree of the planned index `name`.
 pub(super) fn index_tree(
-    pager: &Pager,
+    pager: &dyn PageRead,
     model: &ModelRef<'_>,
     name: &str,
 ) -> Result<BTree, QueryError> {
@@ -208,7 +209,7 @@ pub(super) fn index_tree(
 
 /// Reads the document of an index entry into `buf` (cleared first).
 pub(super) fn load_indexed(
-    pager: &Pager,
+    pager: &dyn PageRead,
     model: &ModelRef<'_>,
     index_key: &[u8],
     buf: &mut Vec<u8>,
@@ -225,7 +226,7 @@ pub(super) fn load_indexed(
 /// order, until it breaks. The index cursor and the document lookups both
 /// borrow the pager, so no re-seek is needed.
 pub(super) fn read_scan(
-    pager: &Pager,
+    pager: &dyn PageRead,
     model: ModelRef<'_>,
     plan: Plan<'_>,
     direction: Direction,

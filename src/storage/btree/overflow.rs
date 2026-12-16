@@ -30,6 +30,7 @@ use crate::storage::btree::{
     error::{BTreeError, NodeError},
     node::{ValueRef, page_buffer, page_size_of},
 };
+use crate::storage::pager::read::PageRead;
 use crate::storage::pager::{
     codec::{read_u32, slice, write_bytes, write_u32},
     disk::Pager,
@@ -239,7 +240,11 @@ pub(crate) fn write_chain(pager: &mut Pager, value: &[u8]) -> Result<PageId, BTr
 /// - [`BTreeError::CorruptTree`] if a page of the chain is not an overflow
 ///   page, a page but the last is not full, or the chain is shorter or longer
 ///   than the length in the leaf cell (this also rules out cycles).
-pub fn read_value(pager: &Pager, value: ValueRef<'_>, out: &mut Vec<u8>) -> Result<(), BTreeError> {
+pub fn read_value(
+    pager: &dyn PageRead,
+    value: ValueRef<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), BTreeError> {
     match value {
         ValueRef::Inline(bytes) => {
             out.extend_from_slice(bytes);
@@ -257,11 +262,16 @@ pub fn read_value(pager: &Pager, value: ValueRef<'_>, out: &mut Vec<u8>) -> Resu
 }
 
 /// Reads the chain of `len` bytes that starts at `first` into `out`.
-fn read_chain(pager: &Pager, len: u32, first: PageId, out: &mut Vec<u8>) -> Result<(), BTreeError> {
+fn read_chain(
+    pager: &dyn PageRead,
+    len: u32,
+    first: PageId,
+    out: &mut Vec<u8>,
+) -> Result<(), BTreeError> {
     let mut walker = ChainWalker::new(pager, len, first)?;
     // A valid chain cannot hold more than the file does, so a corrupt length
     // does not reserve more than that.
-    let file_capacity = usize::try_from(pager.page_count())
+    let file_capacity = usize::try_from(pager.header().page_count)
         .unwrap_or(usize::MAX)
         .saturating_mul(overflow_capacity(pager.page_size()));
     out.reserve(walker.remaining.min(file_capacity));
@@ -330,7 +340,7 @@ struct ChainWalker {
 
 impl ChainWalker {
     /// Starts a walk over a chain of `len` bytes at `first`. Reads nothing.
-    fn new(pager: &Pager, len: u32, first: PageId) -> Result<Self, BTreeError> {
+    fn new(pager: &dyn PageRead, len: u32, first: PageId) -> Result<Self, BTreeError> {
         let remaining = usize::try_from(len).map_err(|_| BTreeError::CorruptTree {
             page: first,
             reason: "overflow value length does not fit in memory",
@@ -351,7 +361,11 @@ impl ChainWalker {
 
     /// Reads and validates the next page into `buffer`. Returns `None` when
     /// the chain is complete.
-    fn step(&mut self, pager: &Pager, buffer: &mut [u8]) -> Result<Option<ChainStep>, BTreeError> {
+    fn step(
+        &mut self,
+        pager: &dyn PageRead,
+        buffer: &mut [u8],
+    ) -> Result<Option<ChainStep>, BTreeError> {
         let Some(id) = self.next else {
             return Ok(None);
         };
