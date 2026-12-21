@@ -7,27 +7,53 @@ use std::time::Duration;
 
 use crate::catalog::Database;
 
-/// A function the server calls on the blocking thread, under the database
-/// lock, before it runs a statement or a stream. It gets the opcode and the
-/// database.
+/// A function the server calls on the blocking thread before it runs a
+/// statement or a stream. It gets the opcode, and the database when the
+/// statement runs under the database lock.
 ///
 /// This is fault injection for tests: a test hands one in to make a statement
 /// panic, and checks that the server stops instead of serving a database whose
 /// in-memory state it cannot trust. It is `None` in every real configuration.
+///
+/// A hook made with [`FaultHook::new`] runs for statements that take the lock
+/// (writes, and every statement inside a transaction). A hook made with
+/// [`FaultHook::on_read`] runs for reads served from a snapshot, which take no
+/// lock and so have no database to give (ADR 0019).
 #[derive(Clone)]
-pub struct FaultHook(Arc<HookFn>);
+pub struct FaultHook(Hook);
 
-type HookFn = dyn Fn(u8, &mut Database) + Send + Sync;
+#[derive(Clone)]
+enum Hook {
+    Locked(Arc<LockedFn>),
+    Snapshot(Arc<SnapshotFn>),
+}
+
+type LockedFn = dyn Fn(u8, &mut Database) + Send + Sync;
+type SnapshotFn = dyn Fn(u8) + Send + Sync;
 
 impl FaultHook {
-    /// Wraps `hook`.
+    /// Wraps `hook`, which runs under the database lock.
     pub fn new(hook: impl Fn(u8, &mut Database) + Send + Sync + 'static) -> Self {
-        Self(Arc::new(hook))
+        Self(Hook::Locked(Arc::new(hook)))
     }
 
-    /// Runs the hook.
+    /// Wraps `hook`, which runs for a read served from a snapshot.
+    pub fn on_read(hook: impl Fn(u8) + Send + Sync + 'static) -> Self {
+        Self(Hook::Snapshot(Arc::new(hook)))
+    }
+
+    /// Runs the hook of a statement that holds the lock.
     pub(super) fn call(&self, opcode: u8, db: &mut Database) {
-        (self.0)(opcode, db);
+        if let Hook::Locked(hook) = &self.0 {
+            hook(opcode, db);
+        }
+    }
+
+    /// Runs the hook of a read on a snapshot.
+    pub(super) fn call_read(&self, opcode: u8) {
+        if let Hook::Snapshot(hook) = &self.0 {
+            hook(opcode);
+        }
     }
 }
 

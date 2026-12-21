@@ -27,10 +27,8 @@ use std::sync::mpsc::Receiver;
 
 use tokio::sync::mpsc::Sender;
 
-use super::dispatch::{
-    ExecError, Outcome, begin_frame, error_state, finish_frame, write_error, write_text,
-};
-use crate::catalog::{CatalogError, Database};
+use super::dispatch::{ExecError, Outcome, begin_frame, finish_frame, write_error, write_text};
+use crate::catalog::{CatalogError, ReadSource};
 use crate::document::{DocumentBuilder, Value};
 use crate::protocol::{
     BodyWriter, ErrorCode, HEADER_LEN, MAX_FRAME_BODY, ProtocolError, Request, Response, TxnState,
@@ -41,6 +39,7 @@ use crate::query::filter::Filter;
 use crate::query::projection::Projection;
 use crate::query::{self, Pipeline, QueryError};
 use crate::storage::engine::Direction;
+use crate::storage::pager::snapshot::ReadHandle;
 
 /// Bytes of a `Batch` body before the documents: the `u32` count.
 const COUNT_LEN: usize = 4;
@@ -242,28 +241,57 @@ fn start_batch(buf: &mut Vec<u8>) {
     buf.extend_from_slice(&[0u8; COUNT_LEN]);
 }
 
-/// Decodes the request frame `body`, runs it and sends its frames through
-/// `emitter`. Like `dispatch::execute_frame`, the request is decoded again
+/// Decodes the request frame `body`, runs it on `src` (the writer's guard or a
+/// snapshot) and sends its frames through `emitter`. `state` gives the
+/// `txn_state` of an error reply from its code.
+///
+/// Like the statements, Like `dispatch::execute_frame`, the request is decoded again
 /// here because it borrows the buffer that moved to the blocking thread.
 ///
 /// # Errors
 /// A [`ProtocolError`] if the body does not decode or a frame cannot be built.
 pub(super) fn execute_stream(
-    db: &Database,
+    src: &impl ReadSource,
+    opcode: u8,
+    body: &[u8],
+    emitter: &mut Emitter,
+    state: impl FnOnce(ErrorCode) -> TxnState,
+) -> Result<Outcome, ProtocolError> {
+    let request = Request::decode(opcode, body)?;
+    let result = run(src, &request, emitter);
+    let state = result
+        .as_ref()
+        .err()
+        .map_or(TxnState::None, |e| state(e.code()));
+    emitter.finish(result, state)
+}
+
+/// [`execute_stream`] on a fresh snapshot of `reader`, which takes no lock
+/// (ADR 0019). The snapshot lives until the stream ends: when it finishes,
+/// fails, or the receiver is dropped (the emitter then breaks the scan). It is
+/// dropped before this returns, so a checkpoint is blocked no longer than the
+/// stream runs. There is no transaction here, so errors report
+/// `TxnState::None`.
+///
+/// # Errors
+/// A [`ProtocolError`] if the body does not decode or a frame cannot be built.
+pub(super) fn execute_snapshot_stream(
+    reader: &ReadHandle,
     opcode: u8,
     body: &[u8],
     emitter: &mut Emitter,
 ) -> Result<Outcome, ProtocolError> {
-    let request = Request::decode(opcode, body)?;
-    let result = run(db, &request, emitter);
-    let state = result
-        .as_ref()
-        .err()
-        .map_or(TxnState::None, |e| error_state(db, e.code()));
-    emitter.finish(result, state)
+    match reader.snapshot() {
+        Ok(snapshot) => {
+            let result = execute_stream(&snapshot, opcode, body, emitter, |_| TxnState::None);
+            drop(snapshot);
+            result
+        }
+        Err(e) => emitter.finish(Err(ExecError::Pager(e)), TxnState::None),
+    }
 }
 
-fn run(db: &Database, request: &Request<'_>, em: &mut Emitter) -> Result<Ending, ExecError> {
+fn run(db: &impl ReadSource, request: &Request<'_>, em: &mut Emitter) -> Result<Ending, ExecError> {
     match request {
         Request::Find(f) => {
             let filter = Filter::new(f.filter.root())?;
@@ -323,9 +351,9 @@ fn run(db: &Database, request: &Request<'_>, em: &mut Emitter) -> Result<Ending,
 /// One document `{name, schema?}` per model, in name order. After the stream
 /// is over the catalog scan finishes without building more documents: it is a
 /// few entries, so it is not worth an early exit.
-fn list_models(db: &Database, em: &mut Emitter) -> Result<(), CatalogError> {
+fn list_models(db: &impl ReadSource, em: &mut Emitter) -> Result<(), CatalogError> {
     let mut doc = Vec::new();
-    db.models(|name, descriptor| {
+    db.read_view()?.models(|name, descriptor| {
         doc.clear();
         let mut b = DocumentBuilder::new(&mut doc);
         b.key("name")?;
@@ -341,9 +369,9 @@ fn list_models(db: &Database, em: &mut Emitter) -> Result<(), CatalogError> {
 }
 
 /// One document `{name, fields: [...], unique}` per index, in creation order.
-fn list_indexes(db: &Database, model: &str, em: &mut Emitter) -> Result<(), CatalogError> {
+fn list_indexes(db: &impl ReadSource, model: &str, em: &mut Emitter) -> Result<(), CatalogError> {
     let mut doc = Vec::new();
-    db.indexes(model, |index| {
+    db.read_view()?.indexes(model, |index| {
         doc.clear();
         let mut b = DocumentBuilder::new(&mut doc);
         b.key("name")?;

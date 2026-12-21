@@ -148,7 +148,7 @@ Each step is one commit on `feat/mvcc-readers`, in order. Each commit passes
 | 6 | Snapshots and deferred checkpoints | `ReadHandle`, `DbSnapshot`, reader registry, `CheckpointBusy`; `feat(pager): add snapshots and defer checkpoints for readers` | Ch. 5 (MVCC, checkpoints) | Done |
 | 7 | Catalog on snapshots | Catalog reads take a snapshot; `feat(catalog): read the database through snapshots` | Ch. 5 (MVCC) | Done |
 | 8 | Readers fill the pool | Readers add clean frames only when the version read is `index.latest(P)`; `perf(pager): let readers fill the buffer pool` | Ch. 5 (buffer management) | Done |
-| 9 | Server reads on snapshots | Idle reads and streams run on snapshots without the mutex; `feat(server): serve reads and streams from snapshots` | Ch. 5 (isolation levels) | Planned |
+| 9 | Server reads on snapshots | Idle reads and streams run on snapshots without the mutex; `feat(server): serve reads and streams from snapshots` | Ch. 5 (isolation levels) | Done |
 | 10 | Snapshot age | `max_snapshot_age` 60 s, `SnapshotTooOld`; `feat(server): bound snapshot age` | Ch. 5 (checkpoints) | Planned |
 | 11 | Read-only transactions | `BeginRead`, `ReadOnlyTransaction` (408), `CheckpointBusy` (409), client `begin_read`, `se-client begin-read`; `feat(protocol): add read-only transactions` | Ch. 5 (isolation levels) | Planned |
 | 12 | Docs | ADR 0019 accepted; amendments to ADR 0006 (am. 4), 0007 (am. 2), 0015 (am. 2), 0017 (am. 2), 0018 (am. 2); README and the wire protocol guide; `docs: close phase 12 MVCC readers` | n/a | Planned |

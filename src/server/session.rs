@@ -20,6 +20,14 @@
 //!    never second-guesses the engine. A stream does the same, but its closure
 //!    sends frames to the connection while it runs ([`Session::stream`]).
 //!
+//! Reads of an idle session (`FindById`, `Count`, `Explain`, `Stats`, `Verify`
+//! and the streams) skip steps 1 and 2: they run on a blocking thread with a
+//! clone of the [`ReadHandle`], take a fresh snapshot there (one per
+//! statement) and never touch the mutex, so they have no lock wait and no
+//! `LockTimeout` (ADR 0019). A stream's snapshot lives in its blocking closure
+//! until the stream ends, fails or loses its receiver. Inside a transaction the
+//! same requests use the held guard, so they see the transaction's writes.
+//!
 //! The session is in one of three states ([`Txn`]): `Idle`, `Open` (it holds
 //! the guard, and remembers whether the transaction is doomed) and `Lost` (the
 //! idle timeout aborted the transaction; sticky until the client sends
@@ -45,11 +53,13 @@ use tokio::time::timeout;
 use tracing::{debug, error, warn};
 
 use super::config::{FaultHook, ServerConfig};
-use super::dispatch::is_doomed;
-use super::dispatch::{Outcome, execute_frame};
-use super::stream::{Emitter, execute_stream};
+use super::dispatch::{
+    Outcome, error_state, execute_frame, execute_read_frame, is_doomed, reads_snapshot,
+};
+use super::stream::{Emitter, execute_snapshot_stream, execute_stream};
 use crate::catalog::Database;
 use crate::protocol::{FrameHeader, ProtocolError, TxnState, response_opcode};
+use crate::storage::pager::snapshot::ReadHandle;
 
 /// Why a statement got no reply from the database.
 #[derive(Debug, thiserror::Error)]
@@ -125,6 +135,8 @@ pub(super) struct StreamTask(Blocking<Result<Outcome, ProtocolError>>);
 pub(super) struct Session {
     txn: Txn,
     database: Arc<Mutex<Database>>,
+    /// Takes the snapshots of idle reads, without the mutex (ADR 0019).
+    reader: ReadHandle,
     /// Told to stop when the server is poisoned.
     stop: Arc<watch::Sender<bool>>,
     /// Shared by every connection: set by a panic or a poisoned pager.
@@ -135,6 +147,7 @@ pub(super) struct Session {
 impl Session {
     pub(super) const fn new(
         database: Arc<Mutex<Database>>,
+        reader: ReadHandle,
         stop: Arc<watch::Sender<bool>>,
         poisoned: Arc<AtomicBool>,
         config: Arc<ServerConfig>,
@@ -142,6 +155,7 @@ impl Session {
         Self {
             txn: Txn::Idle,
             database,
+            reader,
             stop,
             poisoned,
             config,
@@ -232,11 +246,19 @@ impl Session {
         write_buf: &mut Vec<u8>,
     ) -> Result<Outcome, StatementError> {
         let (opcode, request_id) = (header.opcode, header.request_id);
-        let (result, body, out) = self
-            .run(opcode, read_buf, write_buf, move |db, body, out| {
-                execute_frame(db, opcode, request_id, body, out)
-            })
-            .await?;
+        let (result, body, out) = if self.reads_on_snapshot(opcode) {
+            let task = self.spawn_read(opcode, read_buf, write_buf, move |reader, body, out| {
+                execute_read_frame(reader, opcode, request_id, body, out)
+            })?;
+            self.join(task).await?
+        } else {
+            let task = self
+                .spawn(opcode, read_buf, write_buf, move |db, body, out| {
+                    execute_frame(db, opcode, request_id, body, out)
+                })
+                .await?;
+            self.join(task).await?
+        };
         *read_buf = body;
         *write_buf = out;
         Ok(self.note(result?))
@@ -260,12 +282,21 @@ impl Session {
         let target = self.config.batch_target;
         // A stream builds its frames in buffers of its own, so the reply
         // buffer is not used.
-        let task = self
-            .spawn(opcode, read_buf, &mut Vec::new(), move |db, body, _| {
+        let task = if self.reads_on_snapshot(opcode) {
+            // The snapshot is taken on the blocking thread and lives in this
+            // closure: it drops when the stream ends, fails or loses its
+            // receiver, whichever comes first.
+            self.spawn_read(opcode, read_buf, &mut Vec::new(), move |reader, body, _| {
                 let mut emitter = Emitter::new(frames, spare, request_id, target);
-                execute_stream(db, opcode, body, &mut emitter)
+                execute_snapshot_stream(reader, opcode, body, &mut emitter)
+            })?
+        } else {
+            self.spawn(opcode, read_buf, &mut Vec::new(), move |db, body, _| {
+                let mut emitter = Emitter::new(frames, spare, request_id, target);
+                execute_stream(db, opcode, body, &mut emitter, |code| error_state(db, code))
             })
-            .await?;
+            .await?
+        };
         Ok(StreamTask(task))
     }
 
@@ -350,16 +381,45 @@ impl Session {
         }))
     }
 
-    /// [`Session::spawn`] and [`Session::join`] in one.
-    async fn run<R: Send + 'static>(
-        &mut self,
+    /// Whether `opcode` runs on a fresh snapshot: a read from a session that
+    /// holds no transaction (ADR 0019). A session inside a transaction uses
+    /// its guard, so it sees its own writes.
+    const fn reads_on_snapshot(&self, opcode: u8) -> bool {
+        matches!(self.txn, Txn::Idle) && reads_snapshot(opcode)
+    }
+
+    /// Runs `f` on a blocking thread with the [`ReadHandle`], the request body
+    /// and the reply buffer, without the database lock: `f` takes its own
+    /// snapshot and drops it before it returns. There is no lock wait, so no
+    /// `LockTimeout`. A panic poisons the server, as in [`Session::spawn`].
+    fn spawn_read<R: Send + 'static>(
+        &self,
         opcode: u8,
         read_buf: &mut Vec<u8>,
         write_buf: &mut Vec<u8>,
-        f: impl FnOnce(&mut Database, &[u8], &mut Vec<u8>) -> R + Send + 'static,
-    ) -> Result<(R, Vec<u8>, Vec<u8>), StatementError> {
-        let task = self.spawn(opcode, read_buf, write_buf, f).await?;
-        self.join(task).await
+        f: impl FnOnce(&ReadHandle, &[u8], &mut Vec<u8>) -> R + Send + 'static,
+    ) -> Result<Blocking<R>, StatementError> {
+        if self.is_poisoned() {
+            return Err(StatementError::Poisoned);
+        }
+        let (mut body, mut out) = (std::mem::take(read_buf), std::mem::take(write_buf));
+        let poisoned = Arc::clone(&self.poisoned);
+        let reader = self.reader.clone();
+        let fault: Option<FaultHook> = self.config.fault.clone();
+        Ok(spawn_blocking(move || {
+            let _alarm = PoisonOnPanic(&poisoned);
+            if let Some(hook) = &fault {
+                hook.call_read(opcode);
+            }
+            let result = f(&reader, &body, &mut out);
+            body.clear();
+            Done {
+                result,
+                body,
+                out,
+                held: None,
+            }
+        }))
     }
 
     /// Waits for a blocking task and takes back the guard of a transaction
@@ -468,8 +528,10 @@ mod tests {
         let (stop, _) = watch::channel(false);
         let mut config = ServerConfig::new(([127, 0, 0, 1], 0).into());
         tune(&mut config);
+        let reader = db.read_handle();
         let session = Session::new(
             Arc::new(Mutex::new(db)),
+            reader,
             Arc::new(stop),
             Arc::new(AtomicBool::new(false)),
             Arc::new(config),
@@ -516,14 +578,47 @@ mod tests {
         let held = Arc::clone(&s.database).lock_owned().await;
         let (mut read, mut write) = (Vec::new(), Vec::new());
         let r = s
-            .statement(&header(opcode::STATS), &mut read, &mut write)
+            .statement(&header(opcode::CHECKPOINT), &mut read, &mut write)
             .await;
         ensure!(matches!(r, Err(StatementError::LockTimeout)), "{r:?}");
         drop(held);
         let r = s
-            .statement(&header(opcode::STATS), &mut read, &mut write)
+            .statement(&header(opcode::CHECKPOINT), &mut read, &mut write)
             .await;
         ensure!(matches!(r, Ok(Outcome::Replied)), "{r:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_idle_read_takes_no_lock_and_a_write_does() -> anyhow::Result<()> {
+        let (_dir, mut s) = session(Duration::from_millis(30))?;
+        let held = Arc::clone(&s.database).lock_owned().await;
+        let (mut read, mut write) = (Vec::new(), Vec::new());
+        // Reads run on a snapshot while another task holds the lock.
+        for op in [opcode::STATS, opcode::VERIFY] {
+            let r = s.statement(&header(op), &mut read, &mut write).await;
+            ensure!(matches!(r, Ok(Outcome::Replied)), "{op}: {r:?}");
+            let h = FrameHeader::decode(&write)?;
+            ensure!(h.opcode == response_opcode::INFO, "{op}");
+        }
+        let r = s
+            .statement(&header(opcode::CHECKPOINT), &mut read, &mut write)
+            .await;
+        ensure!(matches!(r, Err(StatementError::LockTimeout)), "{r:?}");
+        drop(held);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_read_inside_a_transaction_uses_the_guard() -> anyhow::Result<()> {
+        let (_dir, mut s) = session(Duration::from_millis(30))?;
+        run(&mut s, opcode::BEGIN).await?;
+        ensure!(!s.reads_on_snapshot(opcode::COUNT));
+        ensure!(run(&mut s, opcode::VERIFY).await?.is_none());
+        ensure!(s.in_transaction());
+        run(&mut s, opcode::ABORT).await?;
+        ensure!(s.reads_on_snapshot(opcode::COUNT));
+        ensure!(!s.reads_on_snapshot(opcode::INSERT));
         Ok(())
     }
 
@@ -566,9 +661,11 @@ mod tests {
             }));
         })?;
         let (mut read, mut write) = (Vec::new(), Vec::new());
-        s.statement(&header(opcode::STATS), &mut read, &mut write)
+        s.statement(&header(opcode::CHECKPOINT), &mut read, &mut write)
             .await?;
-        ensure!(seen.lock().map_err(|_| anyhow::anyhow!("lock"))?.as_slice() == [opcode::STATS]);
+        ensure!(
+            seen.lock().map_err(|_| anyhow::anyhow!("lock"))?.as_slice() == [opcode::CHECKPOINT]
+        );
         Ok(())
     }
 
@@ -578,7 +675,7 @@ mod tests {
         s.database.lock().await.begin()?;
         ensure!(s.database.lock().await.in_transaction());
         let (mut read, mut write) = (Vec::new(), Vec::new());
-        s.statement(&header(opcode::STATS), &mut read, &mut write)
+        s.statement(&header(opcode::CHECKPOINT), &mut read, &mut write)
             .await?;
         ensure!(!s.database.lock().await.in_transaction());
         Ok(())
