@@ -220,6 +220,16 @@ impl World {
             self.pager.pinned_snapshots()? == self.snaps.len(),
             "pin count"
         );
+        // The pool never holds a frame older than the newest WAL image.
+        for at in 0..self.committed.len() {
+            let page = PageId::new(page_id(at)?);
+            if let (Some(latest), Some(frame)) = (
+                self.pager.wal_latest_lsn(page)?,
+                self.pager.pool_frame_lsn(page)?,
+            ) {
+                ensure!(frame >= latest, "stale frame for page {at}");
+            }
+        }
         Ok(())
     }
 

@@ -147,7 +147,7 @@ Each step is one commit on `feat/mvcc-readers`, in order. Each commit passes
 | 5 | Shared committed state | `Arc<Shared>`, `std::sync::Mutex`, `Send + Sync`; panic under the pool lock gives `Poisoned`; `refactor(pager): share committed state behind locks` | Ch. 5 (buffer management) | Done |
 | 6 | Snapshots and deferred checkpoints | `ReadHandle`, `DbSnapshot`, reader registry, `CheckpointBusy`; `feat(pager): add snapshots and defer checkpoints for readers` | Ch. 5 (MVCC, checkpoints) | Done |
 | 7 | Catalog on snapshots | Catalog reads take a snapshot; `feat(catalog): read the database through snapshots` | Ch. 5 (MVCC) | Done |
-| 8 | Readers fill the pool | Readers add clean frames only when the version read is `index.latest(P)`; `perf(pager): let readers fill the buffer pool` | Ch. 5 (buffer management) | Planned |
+| 8 | Readers fill the pool | Readers add clean frames only when the version read is `index.latest(P)`; `perf(pager): let readers fill the buffer pool` | Ch. 5 (buffer management) | Done |
 | 9 | Server reads on snapshots | Idle reads and streams run on snapshots without the mutex; `feat(server): serve reads and streams from snapshots` | Ch. 5 (isolation levels) | Planned |
 | 10 | Snapshot age | `max_snapshot_age` 60 s, `SnapshotTooOld`; `feat(server): bound snapshot age` | Ch. 5 (checkpoints) | Planned |
 | 11 | Read-only transactions | `BeginRead`, `ReadOnlyTransaction` (408), `CheckpointBusy` (409), client `begin_read`, `se-client begin-read`; `feat(protocol): add read-only transactions` | Ch. 5 (isolation levels) | Planned |

@@ -208,7 +208,9 @@ impl Shared {
 
     /// Reads `page_id` as of the snapshot `lsn` with `header` (ADR 0019): the
     /// pool frame if its image is visible at `lsn`, else the WAL image found
-    /// through the index, else the database file. Never fills the pool.
+    /// through the index, else the database file. A read that misses the pool
+    /// may fill it with a clean frame, only if it read the newest committed
+    /// version of the page ([`Shared::fill_if_latest`]).
     pub(super) fn read_at_snapshot(
         &self,
         lsn: u64,
@@ -239,7 +241,60 @@ impl Shared {
             }
             drop(pool);
         }
-        self.load(page_id, Some(lsn), buffer).map(|_| ())
+        let version = self.load(page_id, Some(lsn), buffer)?;
+        self.fill_if_latest(page_id, buffer, version)
+    }
+
+    /// Adds the page a snapshot read just loaded to the pool as a clean frame,
+    /// but only if `version` (the LSN of the WAL image it read, or 0 for the
+    /// database file) is the newest committed version of the page (ADR 0019,
+    /// Q13). Otherwise it does nothing: the read was of an old version, and a
+    /// frame holds one version that a newer snapshot or the writer must see.
+    ///
+    /// The checksum and all I/O happened in `load`, before this call. Here the
+    /// pool lock is taken first and the index read lock second (the lock
+    /// order), and the check and the insert happen under the pool lock, so no
+    /// commit can install a frame between them: a commit installs its frames
+    /// under the pool lock after it indexed its images.
+    ///
+    /// Why a frame filled here is never older than `latest(P)` for long:
+    ///
+    /// 1. A commit that indexes a newer image of `P` before the check makes
+    ///    `latest(P).lsn != version`, so the insert is skipped. One that
+    ///    indexes it after the insert is followed by `install_pool`, which
+    ///    overwrites the frame of `P` unconditionally (`BufferPool::insert`),
+    ///    and the snapshots that need the old image still read it from the
+    ///    WAL (the frame is invisible to them: `frame.lsn >= S`). A commit
+    ///    that has indexed `P` but not yet installed its frame leaves the old
+    ///    frame in place or none; a reader sees `latest != version` and skips.
+    /// 2. A checkpoint that cleared the index between the read and the check
+    ///    leaves `latest(P)` `None`. For a WAL read (`version != 0`) that
+    ///    differs from `version`, so the insert is skipped. For a file read
+    ///    (`version == 0`) the file content of `P` cannot have changed: the
+    ///    read found no entry for `P` below `S`. Newer entries for `P` would
+    ///    mean `S` is below the WAL end, which blocks every checkpoint while
+    ///    this snapshot is pinned. With no entries at all, the backfill does
+    ///    not write `P`. So `latest(P)` `None` and a file read agree.
+    /// 3. The writer reads and evicts under the same pool lock. Its own
+    ///    `read_page` inserts the newest version, which is the only one a
+    ///    reader can also have inserted, so the bytes are equal. Eviction
+    ///    only drops clean frames. A frame already present is never replaced
+    ///    here (`insert_if_absent`).
+    fn fill_if_latest(
+        &self,
+        page_id: PageId,
+        buffer: &[u8],
+        version: u64,
+    ) -> Result<(), PagerError> {
+        let mut pool = self.pool()?;
+        let index = self.index()?;
+        let latest = index.latest(page_id).map_or(0, |entry| entry.lsn);
+        drop(index);
+        if latest == version {
+            pool.insert_if_absent(page_id, buffer, version)?;
+        }
+        drop(pool);
+        Ok(())
     }
 
     /// Pins a snapshot: reads the published horizon and registers its
@@ -1303,6 +1358,30 @@ impl Pager {
     /// - [`PagerError::Poisoned`] if a lock was poisoned.
     pub fn wal_index_len(&self) -> Result<usize, PagerError> {
         Ok(self.shared.index()?.len())
+    }
+
+    /// The LSN of the pool frame that holds `page_id` (0 for an image from the
+    /// database file), or `None` if it is not cached. An inspector for tests:
+    /// it does not touch the pool statistics.
+    ///
+    /// # Errors
+    ///
+    /// - [`PagerError::Poisoned`] if a lock was poisoned.
+    #[doc(hidden)]
+    pub fn pool_frame_lsn(&self, page_id: PageId) -> Result<Option<u64>, PagerError> {
+        Ok(self.shared.pool()?.frame_lsn(page_id))
+    }
+
+    /// The LSN of the newest committed WAL image of `page_id`, or `None` if
+    /// the WAL index has none (the page lives in the database file). An
+    /// inspector for tests.
+    ///
+    /// # Errors
+    ///
+    /// - [`PagerError::Poisoned`] if a lock was poisoned.
+    #[doc(hidden)]
+    pub fn wal_latest_lsn(&self, page_id: PageId) -> Result<Option<u64>, PagerError> {
+        Ok(self.shared.index()?.latest(page_id).map(|entry| entry.lsn))
     }
 
     /// Returns a copy of the buffer pool counters.

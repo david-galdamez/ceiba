@@ -157,6 +157,32 @@ impl BufferPool {
         Ok(())
     }
 
+    /// Caches `data` for page `id` only if no frame holds the page: a present
+    /// frame is left untouched, whatever its LSN, and its `referenced` bit and
+    /// the stats do not change. Returns whether the frame was added. A reader
+    /// uses this to fill the pool without ever replacing a version the writer
+    /// installed (ADR 0019, Q13).
+    ///
+    /// # Errors
+    /// `InvalidInput` if `data.len() != page_size`.
+    pub fn insert_if_absent(&mut self, id: PageId, data: &[u8], lsn: u64) -> io::Result<bool> {
+        if self.table.contains_key(&id) {
+            return Ok(false);
+        }
+        let before = self.metas.len();
+        let evictions = self.stats.evictions;
+        self.insert(id, data, lsn)?;
+        Ok(self.metas.len() != before || self.stats.evictions != evictions)
+    }
+
+    /// The LSN of the frame that holds `id`, without touching the `referenced`
+    /// bit or the stats. `None` if the page is not cached.
+    #[must_use]
+    pub fn frame_lsn(&self, id: PageId) -> Option<u64> {
+        let &idx = self.table.get(&id)?;
+        self.metas.get(idx).map(|meta| meta.lsn)
+    }
+
     const fn advance_hand(&mut self, from: usize) {
         self.hand = from.saturating_add(1);
         if self.hand >= self.metas.len() {
@@ -233,6 +259,16 @@ mod tests {
         ensure!(p.get(pid(1)) == Some(&page(1)[..]));
         let s = p.stats();
         ensure!((s.hits, s.misses) == (1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn insert_if_absent_never_replaces_a_frame() -> Result<()> {
+        let mut p = BufferPool::new(PS, 2);
+        ensure!(p.insert_if_absent(pid(1), &page(1), 5)?);
+        ensure!(!p.insert_if_absent(pid(1), &page(2), 9)?);
+        ensure!(p.frame_lsn(pid(1)) == Some(5));
+        ensure!(p.get(pid(1)) == Some(&page(1)[..]));
         Ok(())
     }
 

@@ -67,9 +67,9 @@ impl ReadHandle {
 /// A consistent, read-only view of the database as of one commit (ADR 0019).
 ///
 /// Owns its pin: dropping it unregisters the snapshot (best-effort, never
-/// panics). It reads through the pool, the WAL index and the database file but
-/// never fills the pool, and it never sees pages the writer has staged but not
-/// committed.
+/// panics). It reads through the pool, the WAL index and the database file, and
+/// fills the pool only with the newest committed version of a page. It never sees
+/// pages the writer has staged but not committed.
 pub struct DbSnapshot {
     shared: Arc<Shared>,
     /// The pinned `S`: the WAL end when the snapshot was taken.
