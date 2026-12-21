@@ -24,6 +24,7 @@ use crate::storage::engine::{Direction, EngineCursor, StorageEngine};
 use crate::storage::pager::disk::{Pager, PagerOptions};
 use crate::storage::pager::error::PagerError;
 use crate::storage::pager::read::PageRead;
+use crate::storage::pager::snapshot::ReadHandle;
 use crate::storage::pager::types::PageId;
 
 /// A database file: the engine and the root of the catalog tree.
@@ -199,6 +200,15 @@ impl Database {
     /// A [`CatalogError::Pager`] with `NoTransaction` or `Poisoned`.
     pub fn abort(&mut self) -> Result<(), CatalogError> {
         Ok(self.engine.pager_mut().abort_transaction()?)
+    }
+
+    /// Returns a handle that takes snapshots of the committed database from
+    /// any thread, without borrowing the database (ADR 0019). A snapshot sees
+    /// the last commit as of its creation and never an open transaction's
+    /// uncommitted pages.
+    #[must_use]
+    pub fn read_handle(&self) -> ReadHandle {
+        self.engine.pager().read_handle()
     }
 
     /// Whether an explicit transaction is open.

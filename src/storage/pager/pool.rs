@@ -27,6 +27,10 @@ pub struct PoolStats {
 struct FrameMeta {
     page: PageId,
     referenced: bool,
+    /// LSN of the WAL record that holds the image in this frame, or 0 for an
+    /// image read from the database file (older than every WAL record). A
+    /// snapshot at `S` may use the frame only if `lsn < S` (ADR 0019).
+    lsn: u64,
 }
 
 /// Fixed-capacity page cache: one arena, per-frame metadata, a page table.
@@ -80,7 +84,25 @@ impl BufferPool {
         self.arena.get(range)
     }
 
-    /// Caches `data` for page `id`.
+    /// Like [`BufferPool::get`], but returns the frame only if its image is
+    /// visible at `snapshot` (`lsn < snapshot`). A frame holds one version, so
+    /// a newer frame is a miss for an older snapshot, which then reads the WAL.
+    pub fn get_visible(&mut self, id: PageId, snapshot: u64) -> Option<&[u8]> {
+        let visible = self
+            .table
+            .get(&id)
+            .and_then(|&idx| self.metas.get(idx))
+            .is_some_and(|meta| meta.lsn < snapshot);
+        if visible {
+            self.get(id)
+        } else {
+            self.stats.misses = self.stats.misses.saturating_add(1);
+            None
+        }
+    }
+
+    /// Caches `data` for page `id`, as the image of the record with `lsn`
+    /// (0 for an image read from the database file).
     ///
     /// If the page is cached its bytes are overwritten in place. Otherwise a
     /// free frame is used, or a CLOCK victim is evicted (dropped, never
@@ -88,7 +110,7 @@ impl BufferPool {
     ///
     /// # Errors
     /// `InvalidInput` if `data.len() != page_size`.
-    pub fn insert(&mut self, id: PageId, data: &[u8]) -> io::Result<()> {
+    pub fn insert(&mut self, id: PageId, data: &[u8], lsn: u64) -> io::Result<()> {
         if data.len() != self.page_size {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -101,7 +123,9 @@ impl BufferPool {
                 .get_mut(range)
                 .ok_or_else(broken)?
                 .copy_from_slice(data);
-            self.metas.get_mut(idx).ok_or_else(broken)?.referenced = true;
+            let meta = self.metas.get_mut(idx).ok_or_else(broken)?;
+            meta.referenced = true;
+            meta.lsn = lsn;
             return Ok(());
         }
         if self.capacity == 0 {
@@ -110,6 +134,7 @@ impl BufferPool {
         let meta = FrameMeta {
             page: id,
             referenced: true,
+            lsn,
         };
         if self.metas.len() < self.capacity {
             self.arena.extend_from_slice(data);
@@ -204,7 +229,7 @@ mod tests {
     fn hit_and_miss_counting() -> Result<()> {
         let mut p = BufferPool::new(PS, 2);
         ensure!(p.get(pid(1)).is_none());
-        p.insert(pid(1), &page(1))?;
+        p.insert(pid(1), &page(1), 0)?;
         ensure!(p.get(pid(1)) == Some(&page(1)[..]));
         let s = p.stats();
         ensure!((s.hits, s.misses) == (1, 1));
@@ -214,19 +239,19 @@ mod tests {
     #[test]
     fn wrong_length_is_invalid_input() {
         let mut p = BufferPool::new(PS, 2);
-        let e = p.insert(pid(1), &[0; 3]).err();
+        let e = p.insert(pid(1), &[0; 3], 0).err();
         assert_eq!(e.map(|e| e.kind()), Some(io::ErrorKind::InvalidInput));
     }
 
     #[test]
     fn clock_gives_second_chance() -> Result<()> {
         let mut p = BufferPool::new(PS, 2);
-        p.insert(pid(1), &page(1))?;
-        p.insert(pid(2), &page(2))?;
+        p.insert(pid(1), &page(1), 0)?;
+        p.insert(pid(2), &page(2), 0)?;
         // Both referenced: the hand clears both and evicts page 1.
-        p.insert(pid(3), &page(3))?;
+        p.insert(pid(3), &page(3), 0)?;
         // Page 2 is unreferenced, page 3 is referenced: page 2 goes next.
-        p.insert(pid(4), &page(4))?;
+        p.insert(pid(4), &page(4), 0)?;
         ensure!(p.get(pid(3)).is_some());
         ensure!(p.get(pid(4)).is_some());
         ensure!(p.get(pid(1)).is_none() && p.get(pid(2)).is_none());
@@ -237,11 +262,11 @@ mod tests {
     #[test]
     fn referenced_frame_survives_over_unreferenced() -> Result<()> {
         let mut p = BufferPool::new(PS, 2);
-        p.insert(pid(1), &page(1))?;
-        p.insert(pid(2), &page(2))?;
-        p.insert(pid(3), &page(3))?; // evicts 1
+        p.insert(pid(1), &page(1), 0)?;
+        p.insert(pid(2), &page(2), 0)?;
+        p.insert(pid(3), &page(3), 0)?; // evicts 1
         p.get(pid(2)); // re-reference 2 (3 is referenced from insert)
-        p.insert(pid(4), &page(4))?;
+        p.insert(pid(4), &page(4), 0)?;
         // Both 2 and 3 referenced: hand clears and wraps; victim is the frame
         // under the hand. Either way the newest page is cached.
         ensure!(p.get(pid(4)).is_some());
@@ -252,7 +277,7 @@ mod tests {
     #[test]
     fn capacity_zero() -> Result<()> {
         let mut p = BufferPool::new(PS, 0);
-        p.insert(pid(1), &page(1))?;
+        p.insert(pid(1), &page(1), 0)?;
         ensure!(p.get(pid(1)).is_none());
         ensure!(p.len() == 0);
         Ok(())
@@ -261,18 +286,36 @@ mod tests {
     #[test]
     fn capacity_one_replaces() -> Result<()> {
         let mut p = BufferPool::new(PS, 1);
-        p.insert(pid(1), &page(1))?;
-        p.insert(pid(2), &page(2))?;
+        p.insert(pid(1), &page(1), 0)?;
+        p.insert(pid(2), &page(2), 0)?;
         ensure!(p.get(pid(1)).is_none());
         ensure!(p.get(pid(2)) == Some(&page(2)[..]));
         Ok(())
     }
 
     #[test]
+    fn a_frame_is_visible_only_to_snapshots_after_its_lsn() -> Result<()> {
+        let mut p = BufferPool::new(PS, 2);
+        p.insert(pid(1), &page(1), 0)?;
+        p.insert(pid(2), &page(2), 50)?;
+        // Frame lsn 0 (from the file) is visible to every snapshot above 0.
+        ensure!(p.get_visible(pid(1), 1) == Some(&page(1)[..]));
+        // Visible iff lsn < snapshot.
+        ensure!(p.get_visible(pid(2), 50).is_none());
+        ensure!(p.get_visible(pid(2), 51) == Some(&page(2)[..]));
+        ensure!(p.get_visible(pid(3), 99).is_none());
+        // Overwriting moves the version forward.
+        p.insert(pid(1), &page(7), 80)?;
+        ensure!(p.get_visible(pid(1), 80).is_none());
+        ensure!(p.get_visible(pid(1), 81) == Some(&page(7)[..]));
+        Ok(())
+    }
+
+    #[test]
     fn overwrite_replaces_bytes_in_place() -> Result<()> {
         let mut p = BufferPool::new(PS, 2);
-        p.insert(pid(1), &page(1))?;
-        p.insert(pid(1), &page(9))?;
+        p.insert(pid(1), &page(1), 0)?;
+        p.insert(pid(1), &page(9), 0)?;
         ensure!(p.len() == 1);
         ensure!(p.get(pid(1)) == Some(&page(9)[..]));
         p.clear();
@@ -287,7 +330,7 @@ mod tests {
     fn eviction_never_counts_a_write_back() -> Result<()> {
         let mut p = BufferPool::new(PS, 1);
         for i in 0..5 {
-            p.insert(pid(i), &page(1))?;
+            p.insert(pid(i), &page(1), 0)?;
         }
         ensure!(p.stats().evictions == 4);
         ensure!(p.stats().write_backs == 0);
@@ -330,7 +373,7 @@ mod tests {
                     }
                     Op::Put(i, b) => {
                         let bytes = page(b);
-                        pool.insert(pid(i), &bytes).map_err(|e| io_err(&e))?;
+                        pool.insert(pid(i), &bytes, 0).map_err(|e| io_err(&e))?;
                         latest.insert(pid(i), bytes);
                     }
                 }

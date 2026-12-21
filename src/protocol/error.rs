@@ -258,6 +258,9 @@ pub const fn classify_pager(e: &PagerError) -> ErrorCode {
         | PagerError::FileSizeMismatch { .. }
         | PagerError::FreelistCorrupted { .. } => ErrorCode::Corrupt,
         PagerError::Poisoned => ErrorCode::Poisoned,
+        // Retryable, so it shares the retryable code until step 11 adds its
+        // own wire code (409). The server holds no snapshots yet.
+        PagerError::CheckpointBusy => ErrorCode::LockTimeout,
         PagerError::OperationInProgress => ErrorCode::OperationInProgress,
         PagerError::TransactionInProgress => ErrorCode::TransactionInProgress,
         PagerError::NoTransaction => ErrorCode::NoTransaction,

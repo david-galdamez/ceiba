@@ -192,4 +192,12 @@ pub enum PagerError {
     /// too (ADR 0015).
     #[error("Transaction aborted by a failed statement")]
     TransactionAborted,
+
+    /// An explicit [`Pager::checkpoint`](crate::storage::pager::disk::Pager::checkpoint)
+    /// was refused because a snapshot still reads the WAL at an LSN below its
+    /// end (ADR 0019). Nothing was changed. Retryable: call again after the
+    /// snapshot is dropped. The automatic checkpoints (WAL threshold, `sync`,
+    /// drop) never return it; they defer silently.
+    #[error("Checkpoint busy: a reader snapshot still needs the WAL")]
+    CheckpointBusy,
 }

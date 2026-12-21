@@ -20,6 +20,8 @@ use crate::storage::{
         page::{set_page_lsn, stamp_checksum, verify_checksum},
         pool::{BufferPool, PoolStats},
         read::PageRead,
+        readers::ReaderRegistry,
+        snapshot::ReadHandle,
         types::{PageId, PageSize},
         wal_index::WalIndex,
     },
@@ -55,18 +57,33 @@ pub struct Horizon {
     pub end_lsn: u64,
 }
 
-/// The committed state that readers will share (ADR 0019): everything a read
+/// What the horizon lock protects (ADR 0019): the published commit and the
+/// registry of pinned snapshots. They share one lock so a snapshot reads the
+/// published `end_lsn` and pins it in one step, and so a checkpoint reads the
+/// smallest pin against the same `end_lsn`.
+#[derive(Debug)]
+struct HorizonState {
+    published: Horizon,
+    readers: ReaderRegistry,
+}
+
+/// The committed state that readers share (ADR 0019): everything a read
 /// needs, behind locks, owned through an `Arc` so a snapshot can outlive the
 /// writer's borrow. The writer-only state stays in [`Pager`].
 ///
-/// Lock order: pool, then index. No file I/O happens under the pool lock. A
-/// panic while a thread holds any of these locks poisons it; the accessors map
+/// Lock order: pool, then index, then horizon (the horizon lock is a leaf: it
+/// is never held while taking another lock, and today no thread nests any two).
+/// No file I/O happens under the pool lock. A WAL read by a reader runs under
+/// the index read lock, and the checkpoint resets the WAL under the index
+/// write lock. A panic while a thread holds any of these locks poisons it; the accessors map
 /// that to [`PagerError::Poisoned`] and set the `poisoned` flag, which also
 /// stops later calls that never touch the lock.
 #[derive(Debug)]
-struct Shared {
+pub(super) struct Shared {
     /// The database file, open for reading and writing. Holds the file lock.
     file: File,
+    /// Size of every page.
+    page_size: PageSize,
     /// A duplicate of the WAL file descriptor, for positional image reads.
     wal_file: File,
     /// Page cache (ADR 0007): clean frames only.
@@ -76,7 +93,7 @@ struct Shared {
     /// `create` and `open`: recovery resets the WAL.
     wal_index: RwLock<WalIndex>,
     /// The last published commit.
-    horizon: Mutex<Horizon>,
+    horizon: Mutex<HorizonState>,
     /// Set when a commit failed at or after the WAL fsync, or a lock was
     /// poisoned. Every later call fails with [`PagerError::Poisoned`].
     poisoned: AtomicBool,
@@ -91,19 +108,23 @@ impl Shared {
     ) -> Result<Self, PagerError> {
         Ok(Self {
             file,
+            page_size,
             wal_file: wal.try_clone_file()?,
             pool: Mutex::new(BufferPool::new(page_size.as_usize(), DEFAULT_POOL_CAPACITY)),
             wal_index: RwLock::new(WalIndex::new()),
-            horizon: Mutex::new(horizon),
+            horizon: Mutex::new(HorizonState {
+                published: horizon,
+                readers: ReaderRegistry::new(),
+            }),
             poisoned: AtomicBool::new(false),
         })
     }
 
-    fn poison(&self) {
+    pub(super) fn poison(&self) {
         self.poisoned.store(true, Ordering::SeqCst);
     }
 
-    fn is_poisoned(&self) -> bool {
+    pub(super) fn is_poisoned(&self) -> bool {
         self.poisoned.load(Ordering::SeqCst)
     }
 
@@ -125,7 +146,7 @@ impl Shared {
         self.wal_index.write().map_err(|_| self.lock_poisoned())
     }
 
-    fn horizon(&self) -> Result<MutexGuard<'_, Horizon>, PagerError> {
+    fn horizon(&self) -> Result<MutexGuard<'_, HorizonState>, PagerError> {
         self.horizon.lock().map_err(|_| self.lock_poisoned())
     }
 
@@ -135,6 +156,130 @@ impl Shared {
         self.wal_file
             .read_exact_at(buf, offset)
             .map_err(|e| PagerError::Wal(WalError::Io(e)))
+    }
+
+    /// Reads the committed image of `page_id` that is not in the pool, into
+    /// `buffer`, verifies its checksum and returns the LSN of the image (0 if
+    /// it comes from the database file).
+    ///
+    /// With `snapshot` `None` it takes the newest committed WAL image
+    /// (`latest`, the writer's view); with `Some(S)` the newest image with
+    /// `lsn < S`. The WAL read runs under the index read lock, so a checkpoint
+    /// (index write lock) cannot reset the WAL under it. A page with no WAL
+    /// image is read from the database file, which holds the last checkpoint:
+    /// a checkpoint never runs while a snapshot is behind the WAL end, so that
+    /// is the version every snapshot sees for such a page.
+    fn load(
+        &self,
+        page_id: PageId,
+        snapshot: Option<u64>,
+        buffer: &mut [u8],
+    ) -> Result<u64, PagerError> {
+        let from_wal = {
+            let index = self.index()?;
+            let entry =
+                snapshot.map_or_else(|| index.latest(page_id), |lsn| index.lookup(page_id, lsn));
+            let found = match entry {
+                Some(entry) => {
+                    self.read_wal(buffer, entry.offset)?;
+                    Some(entry.lsn)
+                }
+                None => None,
+            };
+            drop(index);
+            found
+        };
+        if from_wal.is_none()
+            && let Err(e) = self
+                .file
+                .read_exact_at(buffer, page_id.offset(self.page_size))
+        {
+            // A page allocated by a commit that no checkpoint has copied yet
+            // lies past the end of the file: it reads as the zero page it
+            // will become, so its checksum fails like any unwritten page.
+            if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                return Err(e.into());
+            }
+            buffer.fill(0);
+        }
+        verify(page_id, buffer)?;
+        Ok(from_wal.unwrap_or(0))
+    }
+
+    /// Reads `page_id` as of the snapshot `lsn` with `header` (ADR 0019): the
+    /// pool frame if its image is visible at `lsn`, else the WAL image found
+    /// through the index, else the database file. Never fills the pool.
+    pub(super) fn read_at_snapshot(
+        &self,
+        lsn: u64,
+        header: &FileHeader,
+        page_id: PageId,
+        buffer: &mut [u8],
+    ) -> Result<(), PagerError> {
+        if self.is_poisoned() {
+            return Err(PagerError::Poisoned);
+        }
+        if page_id.get() >= header.page_count {
+            return Err(PagerError::PageOutOfBounds {
+                page: page_id,
+                page_count: header.page_count,
+            });
+        }
+        if buffer.len() != self.page_size.as_usize() {
+            return Err(PagerError::BufferSize {
+                expected: self.page_size.as_usize(),
+                actual: buffer.len(),
+            });
+        }
+        {
+            let mut pool = self.pool()?;
+            if let Some(frame) = pool.get_visible(page_id, lsn) {
+                buffer.copy_from_slice(frame);
+                return Ok(());
+            }
+            drop(pool);
+        }
+        self.load(page_id, Some(lsn), buffer).map(|_| ())
+    }
+
+    /// Pins a snapshot: reads the published horizon and registers its
+    /// `end_lsn` in the reader registry under one horizon lock, so a checkpoint
+    /// either sees the pin or ran entirely before it. Returns the pinned LSN
+    /// and the header as of it.
+    pub(super) fn pin_snapshot(&self) -> Result<(u64, FileHeader), PagerError> {
+        if self.is_poisoned() {
+            return Err(PagerError::Poisoned);
+        }
+        let mut horizon = self.horizon()?;
+        let lsn = horizon.published.end_lsn;
+        let header = horizon.published.header;
+        horizon.readers.register(lsn);
+        drop(horizon);
+        Ok((lsn, header))
+    }
+
+    /// Releases a pin. Best-effort, for `Drop`: a poisoned lock is ignored
+    /// (the pager is already unusable) and nothing panics.
+    pub(super) fn unpin_snapshot(&self, lsn: u64) {
+        if let Ok(mut horizon) = self.horizon.lock() {
+            horizon.readers.unregister(lsn);
+            drop(horizon);
+        }
+    }
+
+    /// Whether a checkpoint may reset the WAL: no snapshot is pinned below
+    /// the WAL end. Read under the horizon lock. The writer is the caller and
+    /// commits nothing meanwhile, so `end_lsn` cannot move and no snapshot
+    /// older than it can be pinned after this returns `true`: a new pin takes
+    /// `end_lsn`, which is not behind it.
+    fn readers_allow_checkpoint(&self) -> Result<bool, PagerError> {
+        let horizon = self.horizon()?;
+        let allowed = horizon
+            .readers
+            .min()
+            .is_none_or(|pinned| pinned >= horizon.published.end_lsn);
+        drop(horizon);
+        Ok(allowed)
     }
 }
 
@@ -425,8 +570,6 @@ impl Pager {
             });
         }
 
-        let page_offset = page_id.offset(self.page_size());
-
         if buffer.len() != self.page_size().as_usize() {
             return Err(PagerError::BufferSize {
                 expected: self.page_size().as_usize(),
@@ -449,8 +592,10 @@ impl Pager {
             }
         }
 
-        // Read order (ADR 0019): pool frame, else the newest WAL image from the
-        // index, else the database file. The pool lock ends before any I/O.
+        // Writer's read order (ADR 0019): any pool frame (the newest committed
+        // image), else the newest WAL image from the index, else the database
+        // file. The pool lock ends before any I/O. A snapshot uses `lookup` at
+        // its LSN instead (`Shared::read_at_snapshot`).
         {
             let mut pool = self.shared.pool()?;
             if let Some(frame) = pool.get(page_id) {
@@ -459,32 +604,9 @@ impl Pager {
             }
             drop(pool);
         }
-        // `latest` is enough: there are no snapshots yet, so the reader always
-        // sees the newest committed image (step 6 switches to `lookup`). The
-        // WAL read runs under the index read lock, so a checkpoint cannot reset
-        // the WAL under it.
-        let from_wal = {
-            let index = self.shared.index()?;
-            match index.latest(page_id) {
-                Some(entry) => {
-                    self.shared.read_wal(buffer, entry.offset)?;
-                    true
-                }
-                None => false,
-            }
-        };
-        if !from_wal && let Err(e) = self.shared.file.read_exact_at(buffer, page_offset) {
-            // A page allocated by a commit that no checkpoint has copied yet
-            // lies past the end of the file: it reads as the zero page it
-            // will become, so its checksum fails like any unwritten page.
-            if e.kind() != std::io::ErrorKind::UnexpectedEof {
-                return Err(e.into());
-            }
-            buffer.fill(0);
-        }
-        verify(page_id, buffer)?;
+        let lsn = self.shared.load(page_id, None, buffer)?;
         let mut pool = self.shared.pool()?;
-        pool.insert(page_id, buffer)?;
+        pool.insert(page_id, buffer, lsn)?;
         drop(pool);
         Ok(())
     }
@@ -695,24 +817,38 @@ impl Pager {
         Ok(())
     }
 
-    /// Makes every committed write durable in the database file and empties
-    /// the WAL. Same as [`Pager::checkpoint`]; kept so call sites stay.
+    /// Moves the committed writes into the database file and empties the WAL
+    /// when no snapshot blocks it (see [`Pager::checkpoint`]); kept so call
+    /// sites stay.
+    ///
+    /// Unlike [`Pager::checkpoint`] it never returns
+    /// [`PagerError::CheckpointBusy`]: while a snapshot is behind the WAL end
+    /// the checkpoint is deferred and `sync` returns `Ok`. That is safe
+    /// because every commit is already durable in the WAL (fsynced at commit),
+    /// so deferring costs only a longer WAL and a longer recovery.
     ///
     /// # Errors
     ///
-    /// The errors of [`Pager::checkpoint`].
+    /// The errors of [`Pager::checkpoint`] except `CheckpointBusy`.
     pub fn sync(&mut self) -> Result<(), PagerError> {
-        self.checkpoint()
+        self.check_poisoned()?;
+        if self.op.is_some() {
+            return Err(PagerError::OperationInProgress);
+        }
+        self.checkpoint_inner().map(|_| ())
     }
 
     /// Checkpoint (ADR 0006, D8; ADR 0019; _Database Internals_, Ch. 5): the
     /// only place, with recovery, that writes the database file.
     ///
-    /// Sets the file length from the committed header, copies the newest WAL
-    /// image of every indexed page into the file (verifying each checksum),
-    /// fsyncs the file, then resets the WAL (header rewritten with a raised
-    /// `base_lsn`, fsync, truncate to the header), so LSNs keep increasing, and
-    /// last clears the index. All of the WAL or none of it: there is no
+    /// Runs only when no snapshot is pinned below the WAL end (the smallest
+    /// pinned LSN is at or beyond it): the file would otherwise show a reader
+    /// pages newer than its snapshot. Then it sets the file length from the
+    /// committed header, copies the newest WAL image of every indexed page into
+    /// the file (verifying each checksum), fsyncs the file, resets the WAL under
+    /// the index write lock (header rewritten with a raised `base_lsn`, fsync,
+    /// truncate to the header, so LSNs keep increasing), clears the index and
+    /// republishes the horizon. All of the WAL or none of it: there is no
     /// partial backfill.
     ///
     /// Does nothing when the WAL holds no records: pages reach the database
@@ -721,6 +857,9 @@ impl Pager {
     ///
     /// # Errors
     ///
+    /// - [`PagerError::CheckpointBusy`] if a snapshot is pinned below the WAL
+    ///   end. Retryable; nothing was changed. The automatic checkpoints (WAL
+    ///   threshold, [`Pager::sync`], drop) defer silently instead.
     /// - [`PagerError::Poisoned`] if an earlier commit failed.
     /// - [`PagerError::OperationInProgress`] if called inside
     ///   [`Pager::atomic`]. The pager is left as it was.
@@ -736,12 +875,30 @@ impl Pager {
         if self.op.is_some() {
             return Err(PagerError::OperationInProgress);
         }
-        self.checkpoint_inner()
+        if self.checkpoint_inner()? {
+            Ok(())
+        } else {
+            Err(PagerError::CheckpointBusy)
+        }
     }
 
-    fn checkpoint_inner(&mut self) -> Result<(), PagerError> {
+    /// Runs a checkpoint if the WAL has records and no snapshot blocks it.
+    /// Returns `false`, changing nothing, when a snapshot blocks it.
+    ///
+    /// Why a reader cannot see a truncated WAL (ADR 0019): the reader check is
+    /// made first, under the horizon lock, and only then does the backfill
+    /// write the file. The writer is the caller and commits nothing meanwhile,
+    /// so `end_lsn` is fixed and every snapshot pinned from now on has
+    /// `S == end_lsn`, for which the file after the backfill is the right
+    /// version. A reader reads WAL images only under the index read lock, and
+    /// the reset runs under the index write lock, so it waits for a running
+    /// `pread` and later readers find an empty index and read the file.
+    fn checkpoint_inner(&mut self) -> Result<bool, PagerError> {
         if self.wal.end() <= u64::try_from(HEADER_SIZE).unwrap_or(u64::MAX) {
-            return Ok(());
+            return Ok(true);
+        }
+        if !self.shared.readers_allow_checkpoint()? {
+            return Ok(false);
         }
         let written = match self.backfill() {
             Ok(written) => written,
@@ -755,13 +912,24 @@ impl Pager {
             pool.count_write_backs(written);
             drop(pool);
         }
-        if let Err(e) = self.wal.reset(self.sync_mode) {
-            self.shared.poison();
-            return Err(e.into());
+        {
+            // The index write lock covers the reset and the clear: no reader is
+            // inside a WAL `pread`, and none starts until the index is empty.
+            let mut index = self.shared.index_mut()?;
+            if let Err(e) = self.wal.reset(self.sync_mode) {
+                drop(index);
+                self.shared.poison();
+                return Err(e.into());
+            }
+            index.clear();
+            drop(index);
         }
-        // The WAL holds no records now, so no image can be read through it.
-        self.shared.index_mut()?.clear();
-        Ok(())
+        // LSNs stay monotonic across the reset (`lsn = base_lsn + offset`, and
+        // `reset` sets `base_lsn` to the old `next_lsn`), so a pin taken before
+        // it still compares correctly. The WAL end moved up by one header, so
+        // republish it: a new snapshot then pins the real WAL end.
+        self.publish_horizon()?;
+        Ok(true)
     }
 
     /// Copies the newest WAL image of every indexed page into the database
@@ -1081,7 +1249,7 @@ impl Pager {
         // even its length): only a checkpoint writes it.
         if let Err(e) = self
             .index_images(&op, record_offset, lsn)
-            .and_then(|()| self.install_pool(&op))
+            .and_then(|()| self.install_pool(&op, lsn))
             .and_then(|()| self.publish_horizon())
         {
             self.shared.poison();
@@ -1091,6 +1259,8 @@ impl Pager {
         // The operation is durable now. If this checkpoint fails the error is
         // still returned (the pager is poisoned by then); the caller must
         // reopen, and recovery shows the operation was committed.
+        // A snapshot behind the WAL end defers the checkpoint silently: the
+        // next commit past the threshold tries again.
         if self.wal.end() > self.checkpoint_threshold {
             self.checkpoint_inner()?;
         }
@@ -1116,10 +1286,10 @@ impl Pager {
     /// Installs every committed image as a clean frame, so no cached page is
     /// stale. The WAL and the index hold the image, so a frame is dropped
     /// without a write when evicted. With capacity 0 nothing is cached.
-    fn install_pool(&self, op: &OpState) -> Result<(), PagerError> {
+    fn install_pool(&self, op: &OpState, lsn: u64) -> Result<(), PagerError> {
         let mut pool = self.shared.pool()?;
         for (id, image) in &op.dirty {
-            pool.insert(*id, image)?;
+            pool.insert(*id, image, lsn)?;
         }
         drop(pool);
         Ok(())
@@ -1130,8 +1300,8 @@ impl Pager {
     /// whole commit.
     fn publish_horizon(&self) -> Result<(), PagerError> {
         let mut horizon = self.shared.horizon()?;
-        horizon.header = self.file_header;
-        horizon.end_lsn = self.wal.next_lsn();
+        horizon.published.header = self.file_header;
+        horizon.published.end_lsn = self.wal.next_lsn();
         drop(horizon);
         Ok(())
     }
@@ -1142,7 +1312,25 @@ impl Pager {
     ///
     /// - [`PagerError::Poisoned`] if a lock was poisoned.
     pub fn horizon(&self) -> Result<Horizon, PagerError> {
-        Ok(*self.shared.horizon()?)
+        Ok(self.shared.horizon()?.published)
+    }
+
+    /// Returns a handle that takes snapshots of the committed state from any
+    /// thread, without the writer (ADR 0019). Cheap; it keeps the database file
+    /// open and locked while it or any of its snapshots lives, even after this
+    /// pager is dropped.
+    #[must_use]
+    pub fn read_handle(&self) -> ReadHandle {
+        ReadHandle::new(Arc::clone(&self.shared))
+    }
+
+    /// Number of snapshots pinned right now (duplicates counted).
+    ///
+    /// # Errors
+    ///
+    /// - [`PagerError::Poisoned`] if a lock was poisoned.
+    pub fn pinned_snapshots(&self) -> Result<usize, PagerError> {
+        Ok(self.shared.horizon()?.readers.len())
     }
 
     /// Number of page images in the WAL index: committed images in the WAL
@@ -1463,6 +1651,287 @@ mod tests {
         ensure!(matches!(
             tree.get(&pager, b"key", &mut out),
             Err(BTreeError::Pager(PagerError::Poisoned))
+        ));
+        Ok(())
+    }
+
+    // ---- snapshots (ADR 0019) ----
+
+    const PS: usize = 512;
+
+    fn small_pager(dir: &tempfile::TempDir, frames: usize) -> Result<Pager> {
+        let mut pager = Pager::create(
+            &dir.path().join("s.db"),
+            PagerOptions {
+                page_size: PageSize::new(u32::try_from(PS)?)?,
+            },
+        )?;
+        pager.set_sync_mode(SyncMode::Off);
+        pager.set_checkpoint_threshold(u64::MAX);
+        pager.set_pool_capacity(frames)?;
+        Ok(pager)
+    }
+
+    fn put(pager: &mut Pager, id: PageId, fill: u8) -> Result<()> {
+        pager.write_page(id, &mut vec![fill; PS])?;
+        Ok(())
+    }
+
+    fn first_byte(view: &dyn PageRead, id: PageId) -> Result<u8> {
+        let mut buf = vec![0u8; PS];
+        view.read_page(id, &mut buf)?;
+        buf.get(100)
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("short page"))
+    }
+
+    const fn assert_send_sync_types() {
+        assert_send_sync::<ReadHandle>();
+        assert_send_sync::<crate::storage::pager::snapshot::DbSnapshot>();
+    }
+
+    #[test]
+    const fn handles_and_snapshots_are_send_and_sync() {
+        assert_send_sync_types();
+    }
+
+    #[test]
+    fn snapshots_pin_and_unpin() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pager = small_pager(&dir, 4)?;
+        let handle = pager.read_handle();
+        ensure!(pager.pinned_snapshots()? == 0);
+        let a = handle.snapshot()?;
+        let other = handle.clone();
+        drop(handle);
+        let b = other.snapshot()?;
+        ensure!(pager.pinned_snapshots()? == 2);
+        ensure!(a.lsn() == b.lsn());
+        drop(a);
+        ensure!(pager.pinned_snapshots()? == 1);
+        drop(b);
+        ensure!(pager.pinned_snapshots()? == 0);
+        Ok(())
+    }
+
+    #[test]
+    fn the_snapshot_lsn_is_the_wal_end_at_snapshot_time() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut pager = small_pager(&dir, 4)?;
+        let handle = pager.read_handle();
+        let before = handle.snapshot()?;
+        ensure!(before.lsn() == pager.wal().next_lsn());
+        let id = pager.allocate_page()?;
+        put(&mut pager, id, 1)?;
+        let after = handle.snapshot()?;
+        ensure!(after.lsn() == pager.wal().next_lsn());
+        ensure!(after.lsn() > before.lsn());
+        ensure!(after.header().page_count == pager.page_count());
+        ensure!(before.header().page_count == 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_does_not_see_a_later_commit() -> Result<()> {
+        for frames in [0, 1, 4, 1024] {
+            let dir = tempfile::tempdir()?;
+            let mut pager = small_pager(&dir, frames)?;
+            let id = pager.allocate_page()?;
+            put(&mut pager, id, 1)?;
+            let old = pager.read_handle().snapshot()?;
+            put(&mut pager, id, 2)?;
+            let new = pager.read_handle().snapshot()?;
+            put(&mut pager, id, 3)?;
+            // Old image from the WAL, whatever the pool holds.
+            ensure!(first_byte(&old, id)? == 1, "frames {frames}");
+            ensure!(first_byte(&new, id)? == 2, "frames {frames}");
+            ensure!(first_byte(&pager, id)? == 3, "frames {frames}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_old_snapshot_reads_the_file_when_the_wal_has_no_older_image() -> Result<()> {
+        for frames in [0, 1, 1024] {
+            let dir = tempfile::tempdir()?;
+            let mut pager = small_pager(&dir, frames)?;
+            let id = pager.allocate_page()?;
+            put(&mut pager, id, 1)?;
+            pager.checkpoint()?;
+            let old = pager.read_handle().snapshot()?;
+            put(&mut pager, id, 2)?;
+            // The only WAL image of `id` is newer than the snapshot, so the
+            // snapshot falls through to the file, which holds the checkpoint.
+            ensure!(first_byte(&old, id)? == 1, "frames {frames}");
+            ensure!(first_byte(&pager, id)? == 2, "frames {frames}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_frame_loaded_from_the_file_is_visible_to_a_snapshot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut pager = small_pager(&dir, 8)?;
+        let id = pager.allocate_page()?;
+        put(&mut pager, id, 4)?;
+        pager.checkpoint()?;
+        pager.set_pool_capacity(8)?;
+        // The writer loads the page from the file: a frame with lsn 0.
+        ensure!(first_byte(&pager, id)? == 4);
+        let snap = pager.read_handle().snapshot()?;
+        let hits = pager.pool_stats()?.hits;
+        ensure!(first_byte(&snap, id)? == 4);
+        ensure!(pager.pool_stats()?.hits == hits + 1, "served by the frame");
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_reads_the_page_count_as_of_its_lsn() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut pager = small_pager(&dir, 4)?;
+        let snap = pager.read_handle().snapshot()?;
+        let id = pager.allocate_page()?;
+        put(&mut pager, id, 9)?;
+        let mut buf = vec![0u8; PS];
+        ensure!(matches!(
+            snap.read_page(id, &mut buf),
+            Err(PagerError::PageOutOfBounds { page_count: 1, .. })
+        ));
+        ensure!(snap.header().page_count == 1);
+        ensure!(snap.read_page(PageId::HEADER, &mut buf).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_never_sees_uncommitted_pages() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut pager = small_pager(&dir, 4)?;
+        let id = pager.allocate_page()?;
+        put(&mut pager, id, 1)?;
+        pager.begin_transaction()?;
+        put(&mut pager, id, 2)?;
+        let snap = pager.read_handle().snapshot()?;
+        ensure!(first_byte(&pager, id)? == 2, "the writer sees its own page");
+        ensure!(first_byte(&snap, id)? == 1);
+        pager.commit_transaction()?;
+        ensure!(first_byte(&snap, id)? == 1, "and not after the commit");
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_checkpoint_is_busy_while_a_snapshot_is_behind() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut pager = small_pager(&dir, 4)?;
+        let id = pager.allocate_page()?;
+        put(&mut pager, id, 1)?;
+        let wal = wal_path(&dir.path().join("s.db"));
+
+        // A snapshot at the WAL end does not block.
+        let at_end = pager.read_handle().snapshot()?;
+        pager.checkpoint()?;
+        ensure!(std::fs::metadata(&wal)?.len() == 32);
+
+        put(&mut pager, id, 2)?;
+        let len = std::fs::metadata(&wal)?.len();
+        ensure!(matches!(
+            pager.checkpoint(),
+            Err(PagerError::CheckpointBusy)
+        ));
+        // `sync` defers silently and changes nothing.
+        pager.sync()?;
+        ensure!(std::fs::metadata(&wal)?.len() == len);
+        ensure!(first_byte(&at_end, id)? == 1);
+        drop(at_end);
+        pager.checkpoint()?;
+        ensure!(std::fs::metadata(&wal)?.len() == 32);
+        ensure!(first_byte(&pager, id)? == 2);
+        Ok(())
+    }
+
+    /// LSNs keep growing across a WAL reset, so a pin from before it still
+    /// compares correctly with the records written after it.
+    #[test]
+    fn a_pin_from_before_a_reset_still_orders_correctly() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut pager = small_pager(&dir, 4)?;
+        let id = pager.allocate_page()?;
+        put(&mut pager, id, 1)?;
+        let s1 = pager.read_handle().snapshot()?;
+        pager.checkpoint()?;
+        let after_reset = pager.horizon()?.end_lsn;
+        ensure!(after_reset >= s1.lsn());
+        ensure!(after_reset == pager.wal().next_lsn());
+        put(&mut pager, id, 2)?;
+        let s2 = pager.read_handle().snapshot()?;
+        ensure!(s2.lsn() > s1.lsn());
+        ensure!(first_byte(&s1, id)? == 1);
+        ensure!(first_byte(&s2, id)? == 2);
+        ensure!(matches!(
+            pager.checkpoint(),
+            Err(PagerError::CheckpointBusy)
+        ));
+        drop(s1);
+        // `s2` is pinned at the WAL end, so it does not block.
+        pager.checkpoint()?;
+        ensure!(first_byte(&s2, id)? == 2);
+        Ok(())
+    }
+
+    #[test]
+    fn the_threshold_checkpoint_defers_then_runs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut pager = small_pager(&dir, 4)?;
+        let wal = wal_path(&dir.path().join("s.db"));
+        let id = pager.allocate_page()?;
+        put(&mut pager, id, 1)?;
+        pager.set_checkpoint_threshold(1000);
+        let snap = pager.read_handle().snapshot()?;
+        for fill in 2..8 {
+            put(&mut pager, id, fill)?;
+        }
+        ensure!(std::fs::metadata(&wal)?.len() > 1000, "deferred: WAL grew");
+        ensure!(first_byte(&snap, id)? == 1);
+        drop(snap);
+        put(&mut pager, id, 9)?;
+        ensure!(std::fs::metadata(&wal)?.len() == 32, "ran after the unpin");
+        ensure!(first_byte(&pager, id)? == 9);
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_outlives_the_pager() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("s.db");
+        let mut pager = small_pager(&dir, 4)?;
+        let id = pager.allocate_page()?;
+        put(&mut pager, id, 1)?;
+        let snap = pager.read_handle().snapshot()?;
+        put(&mut pager, id, 2)?;
+        drop(pager);
+        // The dropped pager's checkpoint was blocked by the snapshot, so the
+        // WAL is intact and the snapshot still reads through it.
+        ensure!(std::fs::metadata(wal_path(&path))?.len() > 32);
+        ensure!(first_byte(&snap, id)? == 1);
+        // The file lock lingers while the snapshot lives.
+        ensure!(matches!(Pager::open(&path), Err(PagerError::Locked)));
+        drop(snap);
+        let reopened = Pager::open(&path)?;
+        ensure!(first_byte(&reopened, id)? == 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_of_a_poisoned_pager_is_refused() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pager = small_pager(&dir, 4)?;
+        let handle = pager.read_handle();
+        let snap = handle.snapshot()?;
+        pager.shared.poison();
+        ensure!(matches!(handle.snapshot(), Err(PagerError::Poisoned)));
+        let mut buf = vec![0u8; PS];
+        ensure!(matches!(
+            snap.read_page(PageId::HEADER, &mut buf),
+            Err(PagerError::Poisoned)
         ));
         Ok(())
     }

@@ -145,7 +145,7 @@ Each step is one commit on `feat/mvcc-readers`, in order. Each commit passes
 | 3 | Index committed images | Commit indexes each image; reads go through the index; write-back stays; `feat(pager): index committed images and read through the index` | Ch. 5 (MVCC) | Done |
 | 4 | WAL as write-back store | Eviction drops clean frames; checkpoint writes the database file; `feat(pager): make the WAL the write-back store` | Ch. 5 (checkpoints, buffer management) | Done |
 | 5 | Shared committed state | `Arc<Shared>`, `std::sync::Mutex`, `Send + Sync`; panic under the pool lock gives `Poisoned`; `refactor(pager): share committed state behind locks` | Ch. 5 (buffer management) | Done |
-| 6 | Snapshots and deferred checkpoints | `ReadHandle`, `DbSnapshot`, reader registry, `CheckpointBusy`; `feat(pager): add snapshots and defer checkpoints for readers` | Ch. 5 (MVCC, checkpoints) | Planned |
+| 6 | Snapshots and deferred checkpoints | `ReadHandle`, `DbSnapshot`, reader registry, `CheckpointBusy`; `feat(pager): add snapshots and defer checkpoints for readers` | Ch. 5 (MVCC, checkpoints) | Done |
 | 7 | Catalog on snapshots | Catalog reads take a snapshot; `feat(catalog): read the database through snapshots` | Ch. 5 (MVCC) | Planned |
 | 8 | Readers fill the pool | Readers add clean frames only when the version read is `index.latest(P)`; `perf(pager): let readers fill the buffer pool` | Ch. 5 (buffer management) | Planned |
 | 9 | Server reads on snapshots | Idle reads and streams run on snapshots without the mutex; `feat(server): serve reads and streams from snapshots` | Ch. 5 (isolation levels) | Planned |

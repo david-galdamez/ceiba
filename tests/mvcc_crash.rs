@@ -202,3 +202,46 @@ fn dropping_the_pager_checkpoints_the_wal_into_the_file() -> Result<()> {
     ensure!(fs::metadata(wal_path(&path))?.len() == u64::try_from(HEADER_SIZE)?);
     Ok(())
 }
+
+/// A crash while a snapshot is open and the checkpoint is deferred: the
+/// database file is untouched, the WAL holds every commit, and recovery gives
+/// the last commit (not the snapshot's older state).
+#[test]
+fn a_crash_with_a_snapshot_open_and_a_checkpoint_deferred_recovers_the_last_commit() -> Result<()> {
+    for frames in [0, 1, 1024] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("w.db");
+        let mut pager = new_pager(&path, frames)?;
+        let id = pager.allocate_page()?;
+        pager.write_page(id, &mut vec![1u8; PS])?;
+        let snapshot = pager.read_handle().snapshot()?;
+        pager.write_page(id, &mut vec![2u8; PS])?;
+        pager.write_page(id, &mut vec![3u8; PS])?;
+        // The deferred checkpoint: explicit says busy, `sync` says nothing.
+        ensure!(matches!(
+            pager.checkpoint(),
+            Err(storage_engine_rs::storage::pager::error::PagerError::CheckpointBusy)
+        ));
+        pager.sync()?;
+        ensure!(
+            fs::metadata(&path)?.len() == u64::try_from(PS)?,
+            "frames {frames}: the file must still be page 0 only"
+        );
+
+        let crash = dir.path().join("crash.db");
+        copy_files(&path, &crash)?;
+        let recovered = Pager::open(&crash)?;
+        ensure!(recovered.page_count() == 2, "frames {frames}");
+        ensure!(
+            read(&recovered, 1)?.get(100) == Some(&3),
+            "frames {frames}: the last commit, not the snapshot's state"
+        );
+        ensure!(recovered.recovery_report().records == 4, "frames {frames}");
+
+        // The live snapshot is unaffected.
+        let mut buf = vec![0u8; PS];
+        storage_engine_rs::storage::pager::read::PageRead::read_page(&snapshot, id, &mut buf)?;
+        ensure!(buf.get(100) == Some(&1), "frames {frames}");
+    }
+    Ok(())
+}
