@@ -11,12 +11,14 @@
 //! | 20     | rest | zero                                   |
 //!
 //! These functions only read and write a buffer in memory. The pager does
-//! the I/O and stamps and verifies the checksum.
+//! the I/O and stamps and verifies the checksum. [`verify_freelist`] walks the
+//! list through any [`PageRead`] view.
 
 use crate::storage::pager::{
     codec::{read_u32, write_u32},
-    error::PageError,
+    error::{PageError, PagerError},
     page::{CHECKSUM_END, PageType, page_type, set_page_type},
+    read::PageRead,
     types::PageId,
 };
 
@@ -92,4 +94,62 @@ pub fn decode_free_page(buffer: &[u8]) -> Result<Option<PageId>, PageError> {
     let page_id = read_u32(buffer, NEXT_FREE_OFFSET)?;
 
     Ok(PageId::from_disk(page_id))
+}
+
+/// Walks the free list of `view` from the head in its file header and checks
+/// that it matches the header: exactly `freelist_count` pages, each one below
+/// `page_count` and a valid free page. Changes nothing.
+///
+/// Follows at most `freelist_count` links, so it never loops forever: a cycle
+/// never reaches the end of the list and is reported as a list longer than
+/// the count. The view can be the writer's pager or a snapshot, which walks
+/// the list as of its LSN.
+///
+/// # Errors
+///
+/// - [`PagerError::Corrupted`] with the page whose checksum is wrong.
+/// - [`PagerError::FreelistCorrupted`] if a page is not a free page
+///   (`page` is that page), a link points past the end of the file (`page`
+///   is the page that holds the link, or 0 for the file header), or the list
+///   is shorter or longer than `freelist_count`.
+/// - [`PagerError::Io`] if a read fails.
+pub fn verify_freelist(view: &dyn PageRead) -> Result<(), PagerError> {
+    let header = view.header();
+    let mut current = header.freelist_head;
+    let mut holder = None;
+    let mut buffer = vec![0u8; view.page_size().as_usize()];
+
+    for _ in 0..header.freelist_count {
+        let Some(head) = current else {
+            return Err(PagerError::FreelistCorrupted {
+                page: holder.unwrap_or(PageId::HEADER),
+                reason: "list is smaller than freelist_count",
+            });
+        };
+        if head.get() >= header.page_count {
+            return Err(PagerError::FreelistCorrupted {
+                page: holder.unwrap_or(PageId::HEADER),
+                reason: "head out of page range",
+            });
+        }
+
+        view.read_page(head, &mut buffer)?;
+
+        let next = decode_free_page(&buffer).map_err(|_| PagerError::FreelistCorrupted {
+            page: head,
+            reason: "error decoding free list",
+        })?;
+
+        holder = current;
+        current = next;
+    }
+
+    if let Some(curr) = current {
+        return Err(PagerError::FreelistCorrupted {
+            page: curr,
+            reason: "list larger than count",
+        });
+    }
+
+    Ok(())
 }

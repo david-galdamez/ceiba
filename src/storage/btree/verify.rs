@@ -42,7 +42,7 @@ use crate::storage::btree::{
 };
 use crate::storage::pager::read::PageRead;
 use crate::storage::pager::{
-    disk::Pager,
+    freelist::verify_freelist,
     page::{PageType, page_type},
     types::PageId,
 };
@@ -323,7 +323,7 @@ pub fn verify_tree(pager: &dyn PageRead, tree: BTree) -> Result<TreeStats, BTree
 /// [`Violation::PageReachedTwice`]), [`BTreeError::Pager`] if the free list is
 /// corrupt, and [`Violation::PageAccounting`] if the pages of the trees plus
 /// the free pages do not add up to the pages of the file.
-pub fn verify_file(pager: &Pager, trees: &[BTree]) -> Result<TreeStats, BTreeError> {
+pub fn verify_file(pager: &dyn PageRead, trees: &[BTree]) -> Result<TreeStats, BTreeError> {
     let mut seen = HashSet::new();
     let mut total = TreeStats::default();
     for &tree in trees {
@@ -333,9 +333,10 @@ pub fn verify_file(pager: &Pager, trees: &[BTree]) -> Result<TreeStats, BTreeErr
         total.node_pages = total.node_pages.saturating_add(stats.node_pages);
         total.overflow_pages = total.overflow_pages.saturating_add(stats.overflow_pages);
     }
-    pager.verify_freelist()?;
-    let free = pager.free_page_count();
-    let in_file = pager.page_count().saturating_sub(1);
+    verify_freelist(pager)?;
+    let header = pager.header();
+    let free = header.freelist_count;
+    let in_file = header.page_count.saturating_sub(1);
     let accounted = u32::try_from(seen.len())
         .ok()
         .and_then(|n| n.checked_add(free));

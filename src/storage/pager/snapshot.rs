@@ -12,6 +12,7 @@ use crate::storage::pager::{
     disk::Shared,
     error::PagerError,
     file_header::FileHeader,
+    pool::PoolStats,
     read::PageRead,
     types::{PageId, PageSize},
 };
@@ -50,6 +51,16 @@ impl ReadHandle {
             lsn,
             header,
         })
+    }
+
+    /// Returns the buffer pool counters (the `Stats` statement). They are
+    /// shared by the writer and every reader, so they belong to no snapshot.
+    ///
+    /// # Errors
+    ///
+    /// - [`PagerError::Poisoned`] if a lock was poisoned.
+    pub fn pool_stats(&self) -> Result<PoolStats, PagerError> {
+        Ok(self.shared.pool()?.stats())
     }
 }
 

@@ -15,7 +15,7 @@ use crate::storage::{
     pager::{
         error::PagerError,
         file_header::FileHeader,
-        freelist::{decode_free_page, encode_free_page},
+        freelist::{self, decode_free_page, encode_free_page},
         op::OpState,
         page::{set_page_lsn, stamp_checksum, verify_checksum},
         pool::{BufferPool, PoolStats},
@@ -134,7 +134,7 @@ impl Shared {
         PagerError::Poisoned
     }
 
-    fn pool(&self) -> Result<MutexGuard<'_, BufferPool>, PagerError> {
+    pub(super) fn pool(&self) -> Result<MutexGuard<'_, BufferPool>, PagerError> {
         self.pool.lock().map_err(|_| self.lock_poisoned())
     }
 
@@ -776,45 +776,7 @@ impl Pager {
     /// - [`PagerError::Io`] if a read fails.
     pub fn verify_freelist(&self) -> Result<(), PagerError> {
         self.check_poisoned()?;
-        let mut current = self.file_header.freelist_head;
-        let mut holder = None;
-        let mut buffer = vec![0u8; self.page_size().as_usize()];
-
-        for _ in 0..self.free_page_count() {
-            if let Some(head) = current {
-                if head.get() >= self.page_count() {
-                    return Err(PagerError::FreelistCorrupted {
-                        page: holder.unwrap_or(PageId::HEADER),
-                        reason: "head out of page range",
-                    });
-                }
-
-                self.read_page(head, &mut buffer)?;
-
-                let next =
-                    decode_free_page(&buffer).map_err(|_| PagerError::FreelistCorrupted {
-                        page: head,
-                        reason: "error decoding free list",
-                    })?;
-
-                holder = current;
-                current = next;
-            } else {
-                return Err(PagerError::FreelistCorrupted {
-                    page: holder.unwrap_or(PageId::HEADER),
-                    reason: "list is smaller than freelist_count",
-                });
-            }
-        }
-
-        if let Some(curr) = current {
-            return Err(PagerError::FreelistCorrupted {
-                page: curr,
-                reason: "list larger than count",
-            });
-        }
-
-        Ok(())
+        freelist::verify_freelist(self)
     }
 
     /// Moves the committed writes into the database file and empties the WAL

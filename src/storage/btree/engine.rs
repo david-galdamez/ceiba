@@ -19,7 +19,7 @@ use std::ops::Bound;
 use crate::storage::{
     btree::{BTree, Cursor, error::BTreeError, overflow},
     engine::{Direction, EngineCursor, StorageEngine},
-    pager::{disk::Pager, types::PageId},
+    pager::{disk::Pager, read::PageRead, types::PageId},
 };
 
 /// A [`StorageEngine`] backed by B+Trees in one pager file.
@@ -104,12 +104,7 @@ impl StorageEngine for BTreeEngine {
         upper: Bound<&'a [u8]>,
         dir: Direction,
     ) -> Result<Self::Cursor<'a>, Self::Error> {
-        tree.range(&self.pager, lower, upper, dir)
-            .map(|cursor| BTreeScan {
-                cursor,
-                pager: &self.pager,
-                done: false,
-            })
+        BTreeScan::open(&self.pager, tree, lower, upper, dir)
     }
 }
 
@@ -121,8 +116,30 @@ impl StorageEngine for BTreeEngine {
 #[derive(Debug)]
 pub struct BTreeScan<'a> {
     cursor: Cursor<'a>,
-    pager: &'a Pager,
+    pager: &'a dyn PageRead,
     done: bool,
+}
+
+impl<'a> BTreeScan<'a> {
+    /// Opens a scan over `tree` between `lower` and `upper`, reading through
+    /// any [`PageRead`] view (the writer's pager or a snapshot).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`BTree::range`].
+    pub fn open(
+        pager: &'a dyn PageRead,
+        tree: BTree,
+        lower: Bound<&'a [u8]>,
+        upper: Bound<&'a [u8]>,
+        dir: Direction,
+    ) -> Result<Self, BTreeError> {
+        tree.range(pager, lower, upper, dir).map(|cursor| Self {
+            cursor,
+            pager,
+            done: false,
+        })
+    }
 }
 
 impl EngineCursor for BTreeScan<'_> {
