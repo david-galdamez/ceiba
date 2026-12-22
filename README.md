@@ -1,7 +1,7 @@
-# storage-engine-rs *(working name)*
+# Ceiba
 
-A document-oriented database written from scratch in Rust, built as a learning
-project while studying *Database Internals* (Alex Petrov).
+Ceiba is a document-oriented database written from scratch in Rust, built as
+a learning project while studying *Database Internals* (Alex Petrov).
 
 It starts as a simple key-value storage engine and grows step by step into a
 full document database: MongoDB-style JSON-like documents, collections with
@@ -17,8 +17,7 @@ eventually vector tables for similarity search.
 > with index scans in queries), multi-document ACID transactions, and an async
 > TCP server with a binary protocol, a client library and a client binary. Readers
 > run on snapshots next to the single writer (Phase 12). Tested through a REPL
-> and over the network. Nothing here is production-ready. The
-> project has no final name yet.
+> and over the network. Nothing here is production-ready.
 
 ---
 
@@ -222,7 +221,7 @@ The server is split into four layers in the library. `protocol` holds the frame
 and body codecs, the requests, the replies and the error codes, with no I/O.
 `server` runs the accept loop, the connections, transactions, batches and
 shutdown. `client` is a blocking client over `std::net`. `cli` holds the command
-syntax that the REPL and `se-client` share. The wire format is in
+syntax that the REPL and `ceiba-client` share. The wire format is in
 [ADR 0018](docs/decisions/0018-wire-protocol.md) and the server design in
 [ADR 0017](docs/decisions/0017-server-architecture.md).
 
@@ -254,7 +253,7 @@ Requirements: a recent stable Rust toolchain (edition 2024).
 
 ```bash
 cargo build
-cargo run --bin storage-engine-rs -- [path]   # starts the test REPL (default file: repl.db)
+cargo run --bin ceiba-repl -- [path]   # starts the test REPL (default file: repl.db)
 ```
 
 REPL commands. Data is stored in a database file (`repl.db` by default, or the
@@ -371,8 +370,8 @@ the REPL refuses a `-wal` file whose database is missing.
 `stats` prints the buffer pool counters since the REPL opened the file:
 `OK hits=N misses=N evictions=N write_backs=N`.
 
-The REPL exists only to check that data is stored correctly. It will be
-replaced by two binaries: a **server** and a **client**.
+The REPL is a test tool: it opens the database file directly, without a server.
+To use the database over the network, see [Server and client](#server-and-client).
 
 ### Inspect a database file
 
@@ -393,28 +392,30 @@ file, its records, and what `checkpoint` and a `kill -9` do to it.
 
 ## Server and client
 
-`se-server` serves one database file over TCP. `se-client` is an interactive
-client that takes the same commands as the REPL and prints nearly the same
-output. The few differences are listed in `src/bin/se-client.rs`.
+`ceiba-server` serves one database file over TCP. `ceiba-client` is an
+interactive client that takes the same commands as the REPL and prints nearly
+the same output. The few differences are listed in
+`src/bin/ceiba-client.rs`.
 
 ```bash
-cargo run --bin se-server -- --db ./app.db --listen 127.0.0.1:7878
-cargo run --bin se-client -- --connect 127.0.0.1:7878
+cargo run --bin ceiba-server -- --db ./app.db --listen 127.0.0.1:7878
+cargo run --bin ceiba-client -- --connect 127.0.0.1:7878
 ```
 
-`se-server` creates the file when it does not exist. Its options are `--db`
-(default `se.db`), `--listen` (default `127.0.0.1:7878`) and `--max-connections`
-(default 128). `se-client --connect` defaults to `127.0.0.1:7878`. The REPL is
-still there, as a test tool: `cargo run --bin storage-engine-rs -- [path]`.
+`ceiba-server` creates the file when it does not exist. Its options are `--db`
+(default `ceiba.db`), `--listen` (default `127.0.0.1:7878`) and
+`--max-connections` (default 128). `ceiba-client --connect` defaults to
+`127.0.0.1:7878`. The REPL is still there, as a test tool:
+`cargo run --bin ceiba-repl -- [path]`.
 
 **Security.** There is no authentication and no TLS. Anyone who can reach the
 port can read, write and drop data. The server listens on `127.0.0.1` by
 default, and it logs a warning when it is told to listen on another address. Do
 not bind it to a network you do not trust.
 
-**Logging.** `se-server` logs with `tracing`. `RUST_LOG` sets the level, and the
-default is `info`, for example `RUST_LOG=debug cargo run --bin se-server -- ...`.
-`se-client` logs nothing.
+**Logging.** `ceiba-server` logs with `tracing`. `RUST_LOG` sets the level, and
+the default is `info`, for example
+`RUST_LOG=debug cargo run --bin ceiba-server -- ...`. `ceiba-client` logs nothing.
 
 **Transactions over the wire.** `begin` keeps the database lock for the
 connection until `commit` or `abort`, so other connections wait for it, for up to
@@ -423,7 +424,7 @@ too.
 
 **Snapshot reads.** Reads run on a snapshot and take no database lock, so a
 read does not wait for a write. A snapshot older than 60 s gets `SnapshotTooOld`
-(retryable). `se-client` has `begin-read`, which keeps one snapshot across
+(retryable). `ceiba-client` has `begin-read`, which keeps one snapshot across
 requests until `commit` or `abort`. A checkpoint reports busy while a reader
 holds an old snapshot.
 

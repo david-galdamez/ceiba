@@ -279,7 +279,7 @@ model's own tree. Terminal 1:
 ```bash
 cargo build
 rm -f target/wal-demo.db target/wal-demo.db-wal
-./target/debug/storage-engine-rs target/wal-demo.db
+./target/debug/ceiba-repl target/wal-demo.db
 ```
 
 ```
@@ -383,20 +383,21 @@ The WAL is now 4156 bytes: 32 + one record of 4124 (one page image, page 2).
 From another terminal, kill the REPL without letting it exit:
 
 ```bash
-pgrep -af '^./target/debug/storage-engine-rs'    # find the process id
+pgrep -af '^./target/debug/ceiba-repl'           # find the process id
 kill -9 <pid>
 ls -l target/wal-demo.db-wal                     # still 4156 bytes
 ```
 
-(`pkill -x` does not work here: it matches names truncated to 15 characters,
-and `storage-engine-rs` has 17. Do not use `pkill -f` with a pattern that also
-appears in your own command line. If you started the REPL with `cargo run`,
-killing `cargo` may not kill the child process.)
+(`pkill -x` matches the process name, which Linux truncates to 15 characters.
+`ceiba-repl` has 10, so `pkill -x ceiba-repl` matches it: `pgrep -x ceiba-repl`
+finds a REPL started with `./target/debug/ceiba-repl`. Do not use `pkill -f`
+with a pattern that also appears in your own command line. If you started the
+REPL with `cargo run`, killing `cargo` may not kill the child process.)
 
 Start the REPL again and list the model:
 
 ```
-$ ./target/debug/storage-engine-rs target/wal-demo.db
+$ ./target/debug/ceiba-repl target/wal-demo.db
 recovered 1 operation (1 page) from target/wal-demo.db-wal
 $ scan users
 01a23350-cc33-7acb-b9d0-e512fcdc9e2e : {"_id":{"$uuid":"01a23350-cc33-7acb-b9d0-e512fcdc9e2e"},"a":1}

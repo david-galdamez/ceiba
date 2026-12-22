@@ -4,7 +4,7 @@ Guidelines for AI agents (Claude Code and others) working on this repository.
 
 ## 1. Project context
 
-This is a document database written from scratch in Rust (see
+The project is Ceiba, a document database written from scratch in Rust (see
 [README.md](README.md)). It starts as a key-value storage engine and grows into
 a MongoDB-style document database with models (collections), validation,
 indexes, ACID transactions, a binary TCP protocol, and later vector tables.
@@ -193,12 +193,12 @@ an accepted decision without the owner.
 | Secondary indexes                         | 0014                         |
 | Transactions, locking, MVCC readers       | 0015, 0019                   |
 | Server, client, wire protocol (v1 frozen) | 0017, 0018, 0019             |
+| Project and binary names                  | 0020                         |
 
 Not covered by an ADR:
 
 - Vectors will live in dedicated vector tables (future phase).
-- The REPL (`storage-engine-rs`) stays as a test tool. `se-server` and
-  `se-client` are placeholder names.
+- The REPL (`ceiba-repl`) stays as a test tool.
 - Target platforms are Linux, macOS and Windows, but today the code is
   unix-only. New code must not add platform-specific code without a `shortcut:`
   comment and an entry in the cross-platform open decision below.
@@ -209,7 +209,7 @@ Not covered by an ADR:
   wal-index, ADR 0019 option A), file header v3 with a checkpoint marker (ADR
   0019, Q12), and multiple writers. Writes still use one database-level exclusive
   lock (ADR 0015, ADR 0017).
-- Project name and license.
+- License.
 - Cross-platform port: how to abstract positional file I/O (`read_exact_at`/
   `write_all_at` vs. Windows `seek_read`/`seek_write`), durable fsync on macOS
   (`F_FULLFSYNC`), OS randomness for UUIDs (`/dev/urandom` today), and adding

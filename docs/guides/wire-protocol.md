@@ -18,9 +18,9 @@ of meaning of an existing code bumps the version (see [Versioning](#versioning))
   opcode says which one a frame is: requests are `0x01` to `0x52`, replies are
   `0x80` to `0x8B` and `0xFF`.
 - Field names below are the names in the Rust code. They are for reference only.
-- The server listens on `127.0.0.1:7878` by default (`se-server --listen`). There
-  is no TLS and no authentication. Do not expose the port to a network you do not
-  trust.
+- The server listens on `127.0.0.1:7878` by default
+  (`ceiba-server --listen`). There is no TLS and no authentication. Do not expose
+  the port to a network you do not trust.
 
 ## Connection and handshake
 
@@ -403,7 +403,7 @@ What a driver should do:
 
 ## Worked example: a session in hex
 
-The session below was run against `se-server` on a new database file. The
+The session below was run against `ceiba-server` on a new database file. The
 requests are the bytes that the crate's codec produces. The replies are the bytes
 that the server sent. Each reply was decoded again with the codec and matched
 its request. The session runs `CreateModel` first, because `Insert` needs the
@@ -423,10 +423,9 @@ reply, byte for byte.
 53 54 4e 50 01 00 01 00 07 00 65 78 61 6d 70 6c
 65
 
-< HelloOk: header 23 00 00 00 81 00 00 00 01 00 00 00  (body 35 bytes)
-01 00 00 00 01 01 00 00 10 00 17 00 73 74 6f 72
-61 67 65 2d 65 6e 67 69 6e 65 2d 72 73 2f 30 2e
-31 2e 30
+< HelloOk: header 17 00 00 00 81 00 00 00 01 00 00 00  (body 23 bytes)
+01 00 00 00 01 01 00 00 10 00 0b 00 63 65 69 62
+61 2f 30 2e 31 2e 30
 
 > CreateModel "people", id 2: header 09 00 00 00 10 00 00 00 02 00 00 00  (body 9 bytes)
 06 00 70 65 6f 70 6c 65 00
@@ -464,7 +463,8 @@ Reading the frames:
   name `str` `07 00` + `example`.
 - **HelloOk** body: version `01 00`; `max_frame_body` `00 00 01 01` =
   16,842,752; `batch_target` `00 00 10 00` = 1,048,576; server name `str`
-  `17 00` + `storage-engine-rs/0.1.0`.
+  `0b 00` + `ceiba/0.1.0`. That is 2 + 4 + 4 + 2 + 11 = 23 bytes, the body
+  length in the header.
 - **CreateModel** body: name `str` `06 00` + `people`, then `opt` tag `00` (no
   schema). **Ok** has an empty body.
 - **Insert** body: model `str` `06 00` + `people`, then the document: length

@@ -443,3 +443,13 @@ e. **Poisoned pager gap closed.** The gap of Phase 11 (a panic between the WAL
 f. **Fault hooks.** `FaultHook::new` still runs for statements that take the lock.
    `FaultHook::on_read` runs for reads served from a snapshot, which take no lock
    (amendment 1, d).
+
+### Amendment 3: final names (2026-12-22)
+
+The decisions above stand. The project is now called Ceiba, as recorded in
+[ADR 0020](0020-project-name.md).
+
+a. **Binaries.** The server binary is `ceiba-server` and the client binary is
+   `ceiba-client`. The text above keeps the names it was written with
+   (`se-server`, `se-client`) and is not edited.
+b. **Default file.** `ceiba-server --db` defaults to `ceiba.db`.
