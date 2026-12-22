@@ -25,7 +25,7 @@ CI runs the three on every push.
 | 2    | `src/storage/file_io.rs`: positional I/O in one module                     | Done   |
 | 3    | Skip the directory fsync on Windows                                        | Done   |
 | 4    | UUID randomness with `getrandom`                                           | Done   |
-| 5    | `ceiba-server` stops cleanly on Windows console events                     | To do  |
+| 5    | `ceiba-server` stops cleanly on Windows console events                     | Done   |
 | 6    | Test helpers that patch files without unix-only calls                      | To do  |
 | 7    | Tests read the file of an open database through the pager handle           | To do  |
 | 8    | Tests that change the file of an open database close it first              | To do  |

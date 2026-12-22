@@ -78,24 +78,35 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Waits for Ctrl-C, or for SIGTERM on unix.
-///
-/// shortcut: SIGTERM is unix-only, so Windows stops on Ctrl-C only. This is
-/// the cross-platform port item in CLAUDE.md section 10.
+/// Waits for Ctrl-C or SIGTERM.
+#[cfg(unix)]
 async fn wait_for_stop_signal() -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = signal(SignalKind::terminate()).context("cannot wait for SIGTERM")?;
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result.context("cannot wait for Ctrl-C"),
-            _ = term.recv() => Ok(()),
-        }
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate()).context("cannot wait for SIGTERM")?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result.context("cannot wait for Ctrl-C"),
+        _ = term.recv() => Ok(()),
     }
-    #[cfg(not(unix))]
-    {
-        tokio::signal::ctrl_c()
-            .await
-            .context("cannot wait for Ctrl-C")
+}
+
+/// Waits for a console event that asks the program to stop: Ctrl-C, Ctrl-Break,
+/// the console window closing, or the system shutting down.
+///
+/// After the last two, Windows ends the process within a few seconds, even if
+/// the shutdown is not done (its deadline is longer, ADR 0017). Nothing
+/// committed is lost: the next open recovers from the WAL.
+#[cfg(windows)]
+async fn wait_for_stop_signal() -> anyhow::Result<()> {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
+    let mut interrupt = ctrl_c().context("cannot wait for Ctrl-C")?;
+    let mut brk = ctrl_break().context("cannot wait for Ctrl-Break")?;
+    let mut close = ctrl_close().context("cannot wait for the console to close")?;
+    let mut shutdown = ctrl_shutdown().context("cannot wait for the system shutdown")?;
+    tokio::select! {
+        _ = interrupt.recv() => {}
+        _ = brk.recv() => {}
+        _ = close.recv() => {}
+        _ = shutdown.recv() => {}
     }
+    Ok(())
 }
