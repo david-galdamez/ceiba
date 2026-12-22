@@ -23,7 +23,7 @@ CI runs the three on every push.
 | 0    | ADRs 0021 and 0022, and this file                                          | Done   |
 | 1    | macOS in CI, as a baseline before the code changes                         | Done   |
 | 2    | `src/storage/file_io.rs`: positional I/O in one module                     | Done   |
-| 3    | Skip the directory fsync on Windows                                        | To do  |
+| 3    | Skip the directory fsync on Windows                                        | Done   |
 | 4    | UUID randomness with `getrandom`                                           | To do  |
 | 5    | `ceiba-server` stops cleanly on Windows console events                     | To do  |
 | 6    | Test helpers that patch files without unix-only calls                      | To do  |

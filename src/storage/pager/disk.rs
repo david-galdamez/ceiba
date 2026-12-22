@@ -1478,8 +1478,16 @@ fn open_or_create_wal(file: &File, path: &Path, sync: SyncMode) -> Result<Wal, P
     }
 }
 
-/// fsyncs the directory that holds `path` (`.` when the path has no parent).
+/// fsyncs the directory that holds `path` (`.` when the path has no parent), so
+/// that the name of a new file survives a power cut.
+///
+/// On Windows it does nothing: `File::open` cannot open a directory there. A
+/// power cut can then lose the name of a new WAL file (ADR 0021).
 fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    // shortcut: no directory fsync on Windows, file header v3 closes the gap
+    if cfg!(windows) {
+        return Ok(());
+    }
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
