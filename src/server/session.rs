@@ -28,11 +28,18 @@
 //! until the stream ends, fails or loses its receiver. Inside a transaction the
 //! same requests use the held guard, so they see the transaction's writes.
 //!
-//! The session is in one of three states ([`Txn`]): `Idle`, `Open` (it holds
-//! the guard, and remembers whether the transaction is doomed) and `Lost` (the
-//! idle timeout aborted the transaction; sticky until the client sends
-//! `Abort`). The connection ends a transaction with [`Session::close`] when it
-//! ends for any reason.
+//! A read-only transaction (`BeginRead`, ADR 0019) holds a [`DbSnapshot`] in
+//! the session instead of the guard. Its reads and streams move the snapshot
+//! into their blocking closure and take it back when they finish, so the
+//! stable view lasts across requests and no lock is held. Nothing in it
+//! touches the mutex. The snapshot is dropped by `Commit`, `Abort`, the idle
+//! timeout, the maximum snapshot age and the end of the connection.
+//!
+//! The session is in one of four states ([`Txn`]): `Idle`, `Open` (it holds
+//! the guard, and remembers whether the transaction is doomed), `Reading` (it
+//! holds a snapshot) and `Lost` (the idle timeout or the snapshot age ended
+//! the transaction; sticky until the client sends `Abort`). The connection
+//! ends a transaction with [`Session::close`] when it ends for any reason.
 //!
 //! A panic in the closure is fatal. The unwind drops the guard, so the lock is
 //! free while the in-memory state of the pager (a half-staged operation, a
@@ -45,7 +52,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, OwnedMutexGuard, mpsc, watch};
 use tokio::task::{JoinHandle, spawn_blocking};
@@ -54,12 +61,14 @@ use tracing::{debug, error, warn};
 
 use super::config::{FaultHook, ServerConfig};
 use super::dispatch::{
-    Outcome, error_state, execute_frame, execute_read_frame, is_doomed, reads_snapshot,
+    HeldRead, Outcome, error_state, execute_frame, execute_held_frame, execute_read_frame,
+    held_state, is_doomed, reads_snapshot,
 };
 use super::stream::{Emitter, execute_snapshot_stream, execute_stream};
 use crate::catalog::Database;
 use crate::protocol::{FrameHeader, ProtocolError, TxnState, response_opcode};
-use crate::storage::pager::snapshot::ReadHandle;
+use crate::storage::pager::error::PagerError;
+use crate::storage::pager::snapshot::{DbSnapshot, ReadHandle};
 
 /// Why a statement got no reply from the database.
 #[derive(Debug, thiserror::Error)]
@@ -102,6 +111,8 @@ struct Done<R> {
     body: Vec<u8>,
     out: Vec<u8>,
     held: Option<Held>,
+    /// The snapshot of a read-only transaction, handed back.
+    read: Option<ReadTxn>,
 }
 
 /// The lock of an open transaction, and whether it is doomed.
@@ -109,6 +120,13 @@ struct Done<R> {
 struct Held {
     guard: OwnedMutexGuard<Database>,
     doomed: bool,
+}
+
+/// The snapshot of a read-only transaction and when it was taken.
+#[derive(Debug)]
+struct ReadTxn {
+    snapshot: DbSnapshot,
+    taken: Instant,
 }
 
 type Blocking<R> = JoinHandle<Done<R>>;
@@ -120,8 +138,10 @@ enum Txn {
     Idle,
     /// A transaction is open and this connection holds the lock.
     Open(Held),
-    /// The idle timeout aborted the transaction. Every request but `Abort` is
-    /// answered `TransactionTimedOut`.
+    /// A read-only transaction is open and this connection holds its snapshot.
+    Reading(ReadTxn),
+    /// The idle timeout or the snapshot age ended the transaction. Every
+    /// request but `Abort` is answered `TransactionTimedOut`.
     Lost,
 }
 
@@ -190,8 +210,19 @@ impl Session {
         matches!(self.txn, Txn::Open(_))
     }
 
-    /// Whether the idle timeout aborted the transaction and the client has not
-    /// acknowledged it with `Abort`.
+    /// Whether this connection holds a read-only transaction.
+    pub(super) const fn in_read_txn(&self) -> bool {
+        matches!(self.txn, Txn::Reading(_))
+    }
+
+    /// Whether this connection holds a transaction of either kind, which the
+    /// idle timeout applies to.
+    pub(super) const fn holds_transaction(&self) -> bool {
+        matches!(self.txn, Txn::Open(_) | Txn::Reading(_))
+    }
+
+    /// Whether the transaction ended by the idle timeout or the snapshot age
+    /// and the client has not acknowledged it with `Abort`.
     pub(super) const fn is_lost(&self) -> bool {
         matches!(self.txn, Txn::Lost)
     }
@@ -200,7 +231,7 @@ impl Session {
     pub(super) const fn txn_state(&self) -> TxnState {
         match &self.txn {
             Txn::Idle => TxnState::None,
-            Txn::Open(Held { doomed: false, .. }) => TxnState::Open,
+            Txn::Open(Held { doomed: false, .. }) | Txn::Reading(_) => TxnState::Open,
             Txn::Open(Held { doomed: true, .. }) => TxnState::Doomed,
             Txn::Lost => TxnState::Lost,
         }
@@ -214,22 +245,109 @@ impl Session {
         }
     }
 
-    /// The idle timeout: aborts the open transaction, releases the lock and
-    /// moves to `Lost`. Does nothing without a transaction.
+    /// The idle timeout: aborts the open transaction, releases the lock (or
+    /// drops the snapshot of a read-only transaction) and moves to `Lost`.
+    /// Does nothing without a transaction.
     pub(super) async fn expire(&mut self) {
-        if let Txn::Open(held) = std::mem::replace(&mut self.txn, Txn::Idle) {
-            warn!("idle transaction timed out: aborting it");
-            release(Arc::clone(&self.poisoned), held.guard).await;
-            self.txn = Txn::Lost;
+        match std::mem::replace(&mut self.txn, Txn::Idle) {
+            Txn::Open(held) => {
+                warn!("idle transaction timed out: aborting it");
+                release(Arc::clone(&self.poisoned), held.guard).await;
+                self.txn = Txn::Lost;
+            }
+            Txn::Reading(read) => {
+                warn!("idle read-only transaction timed out: dropping its snapshot");
+                drop(read);
+                self.txn = Txn::Lost;
+            }
+            other => self.txn = other,
         }
     }
 
     /// The connection ended: aborts the open transaction, if any, and
-    /// releases the lock.
+    /// releases the lock or the snapshot.
     pub(super) async fn close(&mut self) {
-        if let Txn::Open(held) = std::mem::replace(&mut self.txn, Txn::Idle) {
-            debug!("connection ended inside a transaction: aborting it");
-            release(Arc::clone(&self.poisoned), held.guard).await;
+        match std::mem::replace(&mut self.txn, Txn::Idle) {
+            Txn::Open(held) => {
+                debug!("connection ended inside a transaction: aborting it");
+                release(Arc::clone(&self.poisoned), held.guard).await;
+            }
+            Txn::Reading(read) => {
+                debug!("connection ended inside a read-only transaction");
+                drop(read);
+            }
+            Txn::Idle | Txn::Lost => {}
+        }
+    }
+
+    /// `BeginRead` from an Idle session: pins a snapshot and holds it as a
+    /// read-only transaction. No lock is taken. The inner error is the
+    /// pager's (`Poisoned` also poisons the server).
+    ///
+    /// # Errors
+    /// [`StatementError`] if the task panicked or was cancelled.
+    pub(super) async fn begin_read(&mut self) -> Result<Result<(), PagerError>, StatementError> {
+        if self.is_poisoned() {
+            return Err(StatementError::Poisoned);
+        }
+        let reader = self.reader.clone();
+        let flag = Arc::clone(&self.poisoned);
+        let task = spawn_blocking(move || {
+            let _alarm = PoisonOnPanic(&flag);
+            reader.snapshot()
+        });
+        match task.await {
+            Ok(Ok(snapshot)) => {
+                self.txn = Txn::Reading(ReadTxn {
+                    snapshot,
+                    taken: Instant::now(),
+                });
+                Ok(Ok(()))
+            }
+            Ok(Err(e)) => {
+                if matches!(e, PagerError::Poisoned) {
+                    self.poisoned.store(true, Ordering::SeqCst);
+                }
+                Ok(Err(e))
+            }
+            Err(e) if e.is_panic() => {
+                error!("taking a snapshot panicked: the in-memory state is not trusted");
+                self.poisoned.store(true, Ordering::SeqCst);
+                Err(StatementError::Panicked)
+            }
+            Err(_) => Err(StatementError::Cancelled),
+        }
+    }
+
+    /// `Commit` or `Abort` of a read-only transaction: drops the snapshot.
+    pub(super) fn end_read(&mut self) {
+        if self.in_read_txn() {
+            self.txn = Txn::Idle;
+        }
+    }
+
+    /// Whether the snapshot of the read-only transaction reached
+    /// `max_snapshot_age`.
+    pub(super) fn read_expired(&self) -> bool {
+        matches!(&self.txn, Txn::Reading(r) if r.taken.elapsed() >= self.config.max_snapshot_age)
+    }
+
+    /// The snapshot is too old: drops it and moves to `Lost`, so the client
+    /// learns it with `TransactionTimedOut` until it sends `Abort`.
+    pub(super) fn expire_read(&mut self) {
+        if self.in_read_txn() {
+            warn!("read-only transaction outlived the snapshot age: dropping its snapshot");
+            self.txn = Txn::Lost;
+        }
+    }
+
+    /// The `txn_state` of an error reply from the engine when it has no
+    /// transaction open: `Open` inside a read-only transaction.
+    const fn idle_state(&self) -> TxnState {
+        if self.in_read_txn() {
+            TxnState::Open
+        } else {
+            TxnState::None
         }
     }
 
@@ -246,7 +364,20 @@ impl Session {
         write_buf: &mut Vec<u8>,
     ) -> Result<Outcome, StatementError> {
         let (opcode, request_id) = (header.opcode, header.request_id);
-        let (result, body, out) = if self.reads_on_snapshot(opcode) {
+        let idle = self.idle_state();
+        let (result, body, out) = if self.reads_held(opcode) {
+            let (reader, max_age) = (self.reader.clone(), self.config.max_snapshot_age);
+            let task = self.spawn_held(opcode, read_buf, write_buf, move |rt, body, out| {
+                let held = HeldRead {
+                    reader: &reader,
+                    snapshot: &rt.snapshot,
+                    taken: rt.taken,
+                    max_age,
+                };
+                execute_held_frame(&held, opcode, request_id, body, out)
+            })?;
+            self.join(task).await?
+        } else if self.reads_on_snapshot(opcode) {
             let max_age = self.config.max_snapshot_age;
             let task = self.spawn_read(opcode, read_buf, write_buf, move |reader, body, out| {
                 execute_read_frame(reader, max_age, opcode, request_id, body, out)
@@ -255,7 +386,7 @@ impl Session {
         } else {
             let task = self
                 .spawn(opcode, read_buf, write_buf, move |db, body, out| {
-                    execute_frame(db, opcode, request_id, body, out)
+                    execute_frame(db, idle, opcode, request_id, body, out)
                 })
                 .await?;
             self.join(task).await?
@@ -284,7 +415,15 @@ impl Session {
         let max_age = self.config.max_snapshot_age;
         // A stream builds its frames in buffers of its own, so the reply
         // buffer is not used.
-        let task = if self.reads_on_snapshot(opcode) {
+        let task = if self.reads_held(opcode) {
+            // The held snapshot moves into the closure and comes back with
+            // it. The stream may not outlive the snapshot's age.
+            self.spawn_held(opcode, read_buf, &mut Vec::new(), move |rt, body, _| {
+                let mut emitter = Emitter::new(frames, spare, request_id, target);
+                emitter.expire_at(rt.taken.checked_add(max_age));
+                execute_stream(&rt.snapshot, opcode, body, &mut emitter, held_state)
+            })?
+        } else if self.reads_on_snapshot(opcode) {
             // The snapshot is taken on the blocking thread and lives in this
             // closure: it drops when the stream ends, fails or loses its
             // receiver, whichever comes first.
@@ -379,6 +518,7 @@ impl Session {
                 body,
                 out,
                 held,
+                read: None,
             }
         }))
     }
@@ -388,6 +528,48 @@ impl Session {
     /// its guard, so it sees its own writes.
     const fn reads_on_snapshot(&self, opcode: u8) -> bool {
         matches!(self.txn, Txn::Idle) && reads_snapshot(opcode)
+    }
+
+    /// Whether `opcode` runs on the snapshot a read-only transaction holds.
+    const fn reads_held(&self, opcode: u8) -> bool {
+        self.in_read_txn() && reads_snapshot(opcode)
+    }
+
+    /// Runs `f` on a blocking thread with the snapshot of the read-only
+    /// transaction, which moves out of the session until [`Session::join`]
+    /// puts it back. No lock is taken. A panic poisons the server, as in
+    /// [`Session::spawn`].
+    fn spawn_held<R: Send + 'static>(
+        &mut self,
+        opcode: u8,
+        read_buf: &mut Vec<u8>,
+        write_buf: &mut Vec<u8>,
+        f: impl FnOnce(&ReadTxn, &[u8], &mut Vec<u8>) -> R + Send + 'static,
+    ) -> Result<Blocking<R>, StatementError> {
+        if self.is_poisoned() {
+            return Err(StatementError::Poisoned);
+        }
+        let Txn::Reading(read) = std::mem::replace(&mut self.txn, Txn::Idle) else {
+            return Err(StatementError::Cancelled);
+        };
+        let (mut body, mut out) = (std::mem::take(read_buf), std::mem::take(write_buf));
+        let poisoned = Arc::clone(&self.poisoned);
+        let fault: Option<FaultHook> = self.config.fault.clone();
+        Ok(spawn_blocking(move || {
+            let _alarm = PoisonOnPanic(&poisoned);
+            if let Some(hook) = &fault {
+                hook.call_read(opcode);
+            }
+            let result = f(&read, &body, &mut out);
+            body.clear();
+            Done {
+                result,
+                body,
+                out,
+                held: None,
+                read: Some(read),
+            }
+        }))
     }
 
     /// Runs `f` on a blocking thread with the [`ReadHandle`], the request body
@@ -420,6 +602,7 @@ impl Session {
                 body,
                 out,
                 held: None,
+                read: None,
             }
         }))
     }
@@ -434,6 +617,16 @@ impl Session {
             Ok(done) => {
                 if let Some(held) = done.held {
                     self.txn = Txn::Open(held);
+                }
+                if let Some(read) = done.read {
+                    // The snapshot lives as long as `max_snapshot_age`: past
+                    // it the reply already says so (`SnapshotTooOld`).
+                    if read.taken.elapsed() >= self.config.max_snapshot_age {
+                        warn!("read-only transaction outlived the snapshot age");
+                        self.txn = Txn::Lost;
+                    } else {
+                        self.txn = Txn::Reading(read);
+                    }
                 }
                 Ok((done.result, done.body, done.out))
             }

@@ -47,6 +47,7 @@ fn commands_without_arguments() -> TestResult {
     check_eq(&parse_line("models")?, &ParsedCommand::Models)?;
     check_eq(&parse_line("verify")?, &ParsedCommand::Verify)?;
     check_eq(&parse_line("begin")?, &ParsedCommand::Begin)?;
+    check_eq(&parse_line("begin-read")?, &ParsedCommand::BeginRead)?;
     check_eq(&parse_line("commit")?, &ParsedCommand::Commit)?;
     check_eq(&parse_line("abort")?, &ParsedCommand::Abort)?;
     check_eq(&parse_line("checkpoint")?, &ParsedCommand::Checkpoint)?;

@@ -27,7 +27,7 @@ use crate::query::exec;
 use crate::query::filter::Filter;
 use crate::query::update::Update;
 use crate::storage::pager::error::PagerError;
-use crate::storage::pager::snapshot::ReadHandle;
+use crate::storage::pager::snapshot::{DbSnapshot, ReadHandle};
 
 /// The empty document `{}`: version byte, container length 8, zero entries.
 /// A test checks that it parses and equals what the builder writes.
@@ -45,8 +45,8 @@ pub(super) enum Route {
     Statement,
     /// A request that streams batches (`stream`).
     Streaming,
-    /// `Begin`, `Commit` or `Abort`: statements that change what the session
-    /// holds.
+    /// `Begin`, `BeginRead`, `Commit` or `Abort`: statements that change what
+    /// the session holds.
     Transaction,
     /// Anything else after the handshake (`Hello`).
     Unexpected,
@@ -76,7 +76,9 @@ pub(super) const fn route(request: &Request<'_>) -> Route {
         | Request::Aggregate { .. }
         | Request::ListModels
         | Request::ListIndexes { .. } => Route::Streaming,
-        Request::Begin | Request::Commit | Request::Abort => Route::Transaction,
+        Request::Begin | Request::BeginRead | Request::Commit | Request::Abort => {
+            Route::Transaction
+        }
         Request::Hello { .. } => Route::Unexpected,
     }
 }
@@ -98,6 +100,53 @@ pub(super) const fn reads_snapshot(opcode: u8) -> bool {
             | opcode::LIST_MODELS
             | opcode::LIST_INDEXES
     )
+}
+
+/// What a read-only transaction (`BeginRead`, ADR 0019) does with a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadTxnRoute {
+    /// `Commit` or `Abort`: ends the transaction and drops the snapshot.
+    End,
+    /// `Begin` or `BeginRead`: a transaction is already open.
+    Nested,
+    /// A write or DDL statement: refused with `ReadOnlyTransaction` (408).
+    Write,
+    /// A read or a stream: served from the held snapshot.
+    Snapshot,
+    /// `Checkpoint`: runs on the writer like from any connection. The held
+    /// snapshot pins the WAL, so it is answered `CheckpointBusy`.
+    Writer,
+    /// Anything else (`Ping`, `Hello`): handled as outside a transaction.
+    Other,
+}
+
+/// Decides how a read-only transaction serves `request`.
+pub(super) const fn read_txn_route(request: &Request<'_>) -> ReadTxnRoute {
+    match request {
+        Request::Commit | Request::Abort => ReadTxnRoute::End,
+        Request::Begin | Request::BeginRead => ReadTxnRoute::Nested,
+        Request::CreateModel { .. }
+        | Request::DropModel { .. }
+        | Request::Insert { .. }
+        | Request::Replace { .. }
+        | Request::DeleteById { .. }
+        | Request::UpdateMany { .. }
+        | Request::UpdateOne { .. }
+        | Request::DeleteMany { .. }
+        | Request::CreateIndex { .. }
+        | Request::DropIndex { .. } => ReadTxnRoute::Write,
+        Request::FindById { .. }
+        | Request::Count { .. }
+        | Request::Explain(_)
+        | Request::Stats
+        | Request::Verify
+        | Request::Find(_)
+        | Request::Aggregate { .. }
+        | Request::ListModels
+        | Request::ListIndexes { .. } => ReadTxnRoute::Snapshot,
+        Request::Checkpoint => ReadTxnRoute::Writer,
+        Request::Ping | Request::Hello { .. } => ReadTxnRoute::Other,
+    }
 }
 
 /// What [`execute`] wrote.
@@ -179,8 +228,10 @@ pub(super) fn finish_frame(
     Ok(())
 }
 
-/// Decodes the request frame `body` and runs it. The request is decoded again
-/// here, on the blocking thread, because it borrows the buffer that was moved
+/// Decodes the request frame `body` and runs it. `idle` is the `txn_state` of
+/// an error reply when the engine has no transaction open: `None`, or `Open`
+/// for a connection inside a read-only transaction. The request is decoded
+/// again here, on the blocking thread, because it borrows the buffer that was moved
 /// there; the connection decoded it once to route it.
 ///
 /// # Errors
@@ -188,13 +239,14 @@ pub(super) fn finish_frame(
 /// already) or the reply frame cannot be framed.
 pub(super) fn execute_frame(
     db: &mut Database,
+    idle: TxnState,
     opcode: u8,
     request_id: u32,
     body: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<Outcome, ProtocolError> {
     let request = Request::decode(opcode, body)?;
-    execute(db, request_id, &request, out)
+    execute_idle(db, idle, request_id, &request, out)
 }
 
 /// Runs a statement on `db` and writes the whole reply frame (an error frame
@@ -206,15 +258,34 @@ pub(super) fn execute_frame(
 /// # Errors
 /// A [`ProtocolError`] only if the frame itself cannot be written (a body over
 /// 4 GiB, which the 16 MiB limits rule out).
+#[cfg(test)]
 pub(super) fn execute(
     db: &mut Database,
     request_id: u32,
     request: &Request<'_>,
     out: &mut Vec<u8>,
 ) -> Result<Outcome, ProtocolError> {
+    execute_idle(db, TxnState::None, request_id, request, out)
+}
+
+/// [`execute`] with the `txn_state` that an error reply reports while the
+/// engine has no transaction open.
+fn execute_idle(
+    db: &mut Database,
+    idle: TxnState,
+    request_id: u32,
+    request: &Request<'_>,
+    out: &mut Vec<u8>,
+) -> Result<Outcome, ProtocolError> {
     begin_frame(out);
     let result = run(db, request, out);
-    settle(out, request_id, result, |code| error_state(db, code))
+    settle(out, request_id, result, |code| {
+        if db.in_transaction() {
+            error_state(db, code)
+        } else {
+            idle
+        }
+    })
 }
 
 /// [`execute`] for a read on a fresh snapshot of `reader`, which takes no
@@ -253,6 +324,73 @@ pub(super) fn execute_read_frame(
 ) -> Result<Outcome, ProtocolError> {
     let request = Request::decode(opcode, body)?;
     execute_read(reader, max_age, request_id, &request, out)
+}
+
+/// The snapshot of a read-only transaction and what bounds its age.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HeldRead<'a> {
+    /// Gives the pool counters of `Stats`, which belong to no snapshot.
+    pub(super) reader: &'a ReadHandle,
+    /// The held snapshot.
+    pub(super) snapshot: &'a DbSnapshot,
+    /// When the snapshot was taken.
+    pub(super) taken: Instant,
+    /// The server's `max_snapshot_age`.
+    pub(super) max_age: Duration,
+}
+
+impl HeldRead<'_> {
+    /// Whether the snapshot reached its maximum age.
+    fn too_old(&self) -> bool {
+        self.taken.elapsed() >= self.max_age
+    }
+}
+
+/// Runs a read of a read-only transaction on its held snapshot (ADR 0019). A
+/// read that finishes at least `max_age` after the snapshot was taken is
+/// answered `SnapshotTooOld` instead of its result. An error reply reports
+/// `Open`, except `SnapshotTooOld`, which reports `Lost`: the session drops the
+/// snapshot then.
+///
+/// # Errors
+/// A [`ProtocolError`] if the body does not decode or the reply cannot be
+/// framed.
+pub(super) fn execute_held_frame(
+    held: &HeldRead<'_>,
+    opcode: u8,
+    request_id: u32,
+    body: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Outcome, ProtocolError> {
+    let request = Request::decode(opcode, body)?;
+    begin_frame(out);
+    let result = if held.too_old() {
+        Err(ExecError::SnapshotTooOld)
+    } else {
+        let result = match &request {
+            Request::Stats => held
+                .reader
+                .pool_stats()
+                .map_err(ExecError::from)
+                .and_then(|s| write_pool_stats(out, s)),
+            Request::Verify => write_verify(out, held.snapshot),
+            _ => run_query(held.snapshot, &request, out),
+        };
+        if held.too_old() {
+            Err(ExecError::SnapshotTooOld)
+        } else {
+            result
+        }
+    };
+    settle(out, request_id, result, held_state)
+}
+
+/// The `txn_state` of an error reply inside a read-only transaction.
+pub(super) const fn held_state(code: ErrorCode) -> TxnState {
+    match code {
+        ErrorCode::SnapshotTooOld => TxnState::Lost,
+        _ => TxnState::Open,
+    }
 }
 
 /// Seals the reply of `result` in `out`, or replaces it with an error frame
@@ -482,6 +620,7 @@ fn run(db: &mut Database, request: &Request<'_>, out: &mut Vec<u8>) -> Result<u8
         | Request::Verify => run_admin(db, request, out),
         Request::Hello { .. }
         | Request::Ping
+        | Request::BeginRead
         | Request::ListModels
         | Request::Find(_)
         | Request::Aggregate { .. }

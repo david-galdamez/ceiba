@@ -371,6 +371,12 @@ fn response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<b
         }
         ParsedCommand::Indexes { model } => list_indexes(&model, db, out)?,
         ParsedCommand::Begin => transaction(db, Database::begin, out)?,
+        ParsedCommand::BeginRead => {
+            // The REPL has no snapshot commands (ADR 0019): it is the client's.
+            return Err(ReplError::Input(String::from(
+                "begin-read is only available in se-client",
+            )));
+        }
         ParsedCommand::Commit => transaction(db, Database::commit, out)?,
         ParsedCommand::Abort => transaction(db, Database::abort, out)?,
         ParsedCommand::Verify => verify(db, out)?,
@@ -1320,6 +1326,15 @@ mod tests {
         check_eq(&run_line("commit", &mut db)?.1, &"OK\n")?;
         run_line("begin", &mut db)?;
         check_eq(&run_line("abort", &mut db)?.1, &"OK\n")?;
+        check_eq(&db.in_transaction(), &false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn begin_read_belongs_to_the_client() -> ReplResult<()> {
+        let (_dir, mut db) = open_temp()?;
+        let r = run_line("begin-read", &mut db);
+        check_eq(&is_err(&r, |e| matches!(e, ReplError::Input(_))), &true)?;
         check_eq(&db.in_transaction(), &false)?;
         Ok(())
     }

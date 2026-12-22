@@ -5,8 +5,10 @@
 //! methods of [`Client`] send them. The `_id` of an insert is generated here
 //! (UUID v7), as the REPL does.
 //!
-//! Output matches the REPL line for line, with three differences:
+//! Output matches the REPL line for line, with four differences:
 //!
+//! - `begin-read` (a read-only transaction over one snapshot, ADR 0019) exists
+//!   only here. The REPL has no snapshot commands.
 //! - An error that comes from the server prints as `Server error: <message>`.
 //!   The REPL prefixes by the layer that failed (`Catalog error: `,
 //!   `Query error: `, ...); the wire carries only the message.
@@ -499,6 +501,11 @@ fn response(
         ParsedCommand::Indexes { model } => run_indexes(client, &model, out)?,
         ParsedCommand::Begin => {
             client.begin()?;
+            *in_txn = true;
+            writeln!(out, "OK")?;
+        }
+        ParsedCommand::BeginRead => {
+            client.begin_read()?;
             *in_txn = true;
             writeln!(out, "OK")?;
         }

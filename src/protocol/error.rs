@@ -186,6 +186,10 @@ error_codes! {
     TransactionTimedOut = 406,
     /// 407: a read outlived the server's maximum snapshot age.
     SnapshotTooOld = 407,
+    /// 408: a write or DDL statement inside a read-only transaction.
+    ReadOnlyTransaction = 408,
+    /// 409: a checkpoint cannot run while a snapshot reads the WAL.
+    CheckpointBusy = 409,
     /// 501: an I/O error.
     Io = 501,
     /// 502: the database file is corrupt.
@@ -199,11 +203,15 @@ error_codes! {
 }
 
 impl ErrorCode {
-    /// Whether the client may retry the same request: `LockTimeout` and
-    /// `SnapshotTooOld` (a new request takes a fresh snapshot).
+    /// Whether the client may retry the same request: `LockTimeout`,
+    /// `SnapshotTooOld` (a new request takes a fresh snapshot) and
+    /// `CheckpointBusy` (the readers end).
     #[must_use]
     pub const fn retryable(self) -> bool {
-        matches!(self, Self::LockTimeout | Self::SnapshotTooOld)
+        matches!(
+            self,
+            Self::LockTimeout | Self::SnapshotTooOld | Self::CheckpointBusy
+        )
     }
 }
 
@@ -260,9 +268,7 @@ pub const fn classify_pager(e: &PagerError) -> ErrorCode {
         | PagerError::FileSizeMismatch { .. }
         | PagerError::FreelistCorrupted { .. } => ErrorCode::Corrupt,
         PagerError::Poisoned => ErrorCode::Poisoned,
-        // Retryable, so it shares the retryable code until step 11 adds its
-        // own wire code (409). The server holds no snapshots yet.
-        PagerError::CheckpointBusy => ErrorCode::LockTimeout,
+        PagerError::CheckpointBusy => ErrorCode::CheckpointBusy,
         PagerError::OperationInProgress => ErrorCode::OperationInProgress,
         PagerError::TransactionInProgress => ErrorCode::TransactionInProgress,
         PagerError::NoTransaction => ErrorCode::NoTransaction,
@@ -424,6 +430,8 @@ mod tests {
         (ErrorCode::LockTimeout, 405),
         (ErrorCode::TransactionTimedOut, 406),
         (ErrorCode::SnapshotTooOld, 407),
+        (ErrorCode::ReadOnlyTransaction, 408),
+        (ErrorCode::CheckpointBusy, 409),
         (ErrorCode::Io, 501),
         (ErrorCode::Corrupt, 502),
         (ErrorCode::Poisoned, 503),
@@ -459,9 +467,13 @@ mod tests {
     }
 
     #[test]
-    fn only_lock_timeout_and_snapshot_too_old_are_retryable() -> anyhow::Result<()> {
+    fn only_lock_timeout_snapshot_too_old_and_checkpoint_busy_are_retryable() -> anyhow::Result<()>
+    {
         for &c in ErrorCode::ALL {
-            let expected = matches!(c, ErrorCode::LockTimeout | ErrorCode::SnapshotTooOld);
+            let expected = matches!(
+                c,
+                ErrorCode::LockTimeout | ErrorCode::SnapshotTooOld | ErrorCode::CheckpointBusy
+            );
             ensure!(c.retryable() == expected, "{c:?}");
         }
         Ok(())
@@ -552,6 +564,10 @@ mod tests {
                 C::Poisoned,
             ),
             (classify_pager(&PagerError::Io(io())), C::Io),
+            (
+                classify_pager(&PagerError::CheckpointBusy),
+                C::CheckpointBusy,
+            ),
             (classify_pager(&PagerError::Wal(WalError::Io(io()))), C::Io),
             (
                 classify_pager(&PagerError::Wal(WalError::CorruptHeader)),

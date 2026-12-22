@@ -513,3 +513,31 @@ fn server_shutdown_ends_the_client_with_a_message() -> anyhow::Result<()> {
     ensure!(!err.is_empty(), "no message on stderr");
     Ok(())
 }
+
+#[test]
+fn begin_read_holds_a_snapshot_and_refuses_writes() -> anyhow::Result<()> {
+    // `begin-read` exists only in the client (the REPL has no snapshot
+    // commands), so this script has no parity run.
+    let server = TestServer::start()?;
+    let out = Session::spawn(client(server.addr()?))?.run(&[
+        "create-model m",
+        "insert m {\"a\":1}",
+        "begin-read",
+        "count m",
+        "insert m {\"a\":2}",
+        "begin-read",
+        "commit",
+        "count m",
+        "begin-read",
+        "abort",
+        "begin-read",
+    ])?;
+    // begin-read, count, refused insert, nested begin-read, commit, count
+    // (the refused insert did not happen), begin-read, abort, begin-read.
+    let want = "$ OK\n$ 1\n$ error: the transaction is read-only\n\
+                $ error: a transaction is already open\n$ OK\n$ 1\n$ OK\n$ OK\n$ OK\n\
+                $ transaction aborted\n";
+    let out = normalise(&out);
+    ensure!(out.ends_with(want), "{out}");
+    Ok(())
+}

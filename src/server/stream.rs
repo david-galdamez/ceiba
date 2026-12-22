@@ -123,6 +123,12 @@ impl Emitter {
         self.deadline = Instant::now().checked_add(max_age);
     }
 
+    /// Limits the stream to a fixed `deadline`, for a snapshot that was taken
+    /// earlier (a read-only transaction). `None` means no limit.
+    pub(super) const fn expire_at(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
+    }
+
     /// Adds one document to the stream. `Break` means the stream is over (the
     /// receiver is gone or a frame could not be built): stop the scan.
     pub(super) fn push(&mut self, doc: &[u8]) -> ControlFlow<()> {

@@ -432,9 +432,8 @@ fn a_client_that_disconnects_mid_stream_releases_its_snapshot() -> anyhow::Resul
     let extra = doc_with_id(id(500), r#"{"n":500,"pad":""}"#)?;
     b.insert("m", &DocumentRef::parse(&extra)?)?;
     // The stalled stream pins its snapshot, behind the commit above, so an
-    // explicit checkpoint is busy (reported as the retryable `LockTimeout`
-    // until step 11 adds its own code).
-    ensure!(server_code(b.checkpoint().map(drop))? == ErrorCode::LockTimeout);
+    // explicit checkpoint is busy (the retryable `CheckpointBusy`).
+    ensure!(server_code(b.checkpoint().map(drop))? == ErrorCode::CheckpointBusy);
 
     // `a` goes away with data unread. The write fails, the receiver is
     // dropped, the scan breaks and the snapshot is released.
@@ -444,7 +443,7 @@ fn a_client_that_disconnects_mid_stream_releases_its_snapshot() -> anyhow::Resul
         match b.checkpoint() {
             Ok(_) => break,
             Err(ClientError::Server {
-                error_code: Some(ErrorCode::LockTimeout),
+                error_code: Some(ErrorCode::CheckpointBusy),
                 ..
             }) if start.elapsed() < Duration::from_secs(15) => {
                 std::thread::sleep(Duration::from_millis(20));
@@ -479,7 +478,7 @@ fn a_reader_that_stalls_is_cut_by_the_write_timeout() -> anyhow::Result<()> {
         match b.checkpoint() {
             Ok(_) => break,
             Err(ClientError::Server {
-                error_code: Some(ErrorCode::LockTimeout),
+                error_code: Some(ErrorCode::CheckpointBusy),
                 ..
             }) if start.elapsed() < Duration::from_secs(15) => {
                 std::thread::sleep(Duration::from_millis(20));
