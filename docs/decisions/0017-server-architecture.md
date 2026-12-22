@@ -409,3 +409,37 @@ m. **Binary options.** `se-server` takes `--db` (default `se.db`), `--listen`
 n. **Stop signals.** Ctrl-C works everywhere. SIGTERM is listened for under
    `cfg(unix)`, with the shortcut note in `src/bin/se-server.rs`. On Linux, SIGTERM
    ended a running server with `checkpointed: true`.
+
+### Amendment 2: server reads on snapshots (2026-12-22)
+
+ADR 0019 (MVCC readers) moves reads off the database lock. The decisions above
+stand. The points below are what Phase 12 built, from `src/server/` at commit
+`265f263`.
+
+a. **Reads on snapshots.** Idle reads (`FindById`, `Count`, `Explain`, `Stats`,
+   `Verify`) and streams (`Find`, `Aggregate`, `ListModels`, `ListIndexes`) take a
+   fresh snapshot from a `ReadHandle`, and they run in `spawn_blocking` without
+   the `Mutex<Database>`. The server keeps the `ReadHandle` next to the mutex.
+   Inside a write transaction the same requests use the guard, so they see the
+   transaction's own writes.
+b. **Lock wait.** `lock_wait` (5 s) now applies only to writes, DDL, `Begin` and
+   `Checkpoint`.
+c. **Read-only transactions.** `BeginRead` keeps a `DbSnapshot` in the session
+   (`Txn::Reading`). It takes no lock and reports `txn_state` `Open`. The idle
+   timeout (`idle_txn_timeout`, 30 s) gives `Lost`, as for a write transaction.
+   `max_snapshot_age` (`ServerConfig`, 60 s) is checked at the end of each held
+   read and before each stream batch. A snapshot past it gives `SnapshotTooOld`
+   (407) and `Lost`. The rules of the requests inside the transaction are in
+   ADR 0018, amendment 2.
+d. **Shutdown drain.** The final checkpoint polls for up to 5 s while a reader
+   still holds a snapshot (`READER_DRAIN`). If a snapshot still blocks it, the
+   checkpoint is skipped and `ShutdownReport.checkpointed` is `false`. Nothing
+   is lost: the WAL is durable, and the next open recovers it (ADR 0006).
+e. **Poisoned pager gap closed.** The gap of Phase 11 (a panic between the WAL
+   append and the pool install could leave a stale pool) is closed. A panic while
+   a lock of `Shared` is held poisons that `std::sync::Mutex`. The pager then
+   returns `PagerError::Poisoned`, which the server maps to 503 and treats as
+   fatal. The pager's drop skips its checkpoint when the pager is poisoned.
+f. **Fault hooks.** `FaultHook::new` still runs for statements that take the lock.
+   `FaultHook::on_read` runs for reads served from a snapshot, which take no lock
+   (amendment 1, d).

@@ -128,6 +128,7 @@ the order listed.
 | `0x40` | Begin        | none | `Ok` |
 | `0x41` | Commit       | none | `Ok` |
 | `0x42` | Abort        | none | `Ok` |
+| `0x43` | BeginRead    | none | `Ok` |
 | `0x50` | Checkpoint   | none | `Info` |
 | `0x51` | Stats        | none | `Info` |
 | `0x52` | Verify       | none | `Info` |
@@ -214,8 +215,8 @@ An `Error` reply has this body:
 
 - `code` (`u16`): the stable number of the error. Branch on this, never on the
   message.
-- `retryable` (`bool`): the same request may be sent again. In version 1 only
-  `LockTimeout` (405) sets it.
+- `retryable` (`bool`): the same request may be sent again. In version 1 this is
+  set for `LockTimeout` (405), `SnapshotTooOld` (407) and `CheckpointBusy` (409).
 - `txn_state` (`u8`): the state of this connection's transaction after the error:
 
   | Value | State | Meaning |
@@ -223,7 +224,7 @@ An `Error` reply has this body:
   | 0 | none  | no transaction is open |
   | 1 | open  | a transaction is open and usable |
   | 2 | doomed | a failed statement doomed the transaction. Only `Abort`, or `Commit` (which then closes it as an abort), ends it. Reads and writes get `TransactionAborted` |
-  | 3 | lost  | the server aborted the transaction after the idle timeout. Every request except `Abort` gets `TransactionTimedOut` (406) until you send `Abort` |
+  | 3 | lost  | the server aborted the transaction after the idle timeout, or a read-only transaction outlived the snapshot age (407). Every request except `Abort` gets `TransactionTimedOut` (406) until you send `Abort` |
 
 - `message` (`str`): text for people. It never contains document values. Do not
   parse it.
@@ -271,7 +272,10 @@ known category should be treated as a generic error of that category.
 | 403 | NoTransaction | no | no transaction is open |
 | 404 | OperationInProgress | no | an operation is already in progress |
 | 405 | LockTimeout | **yes** | the database lock was not free within 5 s |
-| 406 | TransactionTimedOut | no | the transaction was aborted after the idle timeout: send `Abort` |
+| 406 | TransactionTimedOut | no | the transaction was aborted after the idle timeout or the snapshot age: send `Abort` |
+| 407 | SnapshotTooOld | **yes** | a read outlived the server's snapshot age (60 s). A new request takes a new snapshot. Inside a read-only transaction, send `Abort` first |
+| 408 | ReadOnlyTransaction | no | a write or DDL statement inside a read-only transaction. The transaction stays open |
+| 409 | CheckpointBusy | **yes** | an explicit `Checkpoint` found a snapshot pinned below the WAL end. Retry after the readers end |
 | 501 | Io | no | an I/O error on the server |
 | 502 | Corrupt | no | the database file is corrupt |
 | 503 | Poisoned | no | fatal: the server stopped after a panic or a failed pager; it closes every connection |
@@ -307,7 +311,8 @@ Connection behaviour after an `Error`:
   The answer is `Ok`, and the state goes back to 0.
 - Closing the connection aborts an open transaction.
 - Statements outside a transaction are **autocommit**: each one is its own
-  transaction. Each write waits for its own `fsync`.
+  transaction. Each write waits for its own `fsync`. A read takes a snapshot for
+  the length of the request and takes no database lock.
 
 Timeouts at a glance (server side, from `ServerConfig`):
 
@@ -317,14 +322,56 @@ Timeouts at a glance (server side, from `ServerConfig`):
 | Frame body after its header | 30 s | connection closed |
 | Frame header, while a transaction is open | 30 s | connection closed, transaction aborted |
 | Reply write | 30 s | connection closed |
-| Lock wait | 5 s | `LockTimeout` (405), retryable |
-| Idle transaction | 30 s | `TxnLost` state, `TransactionTimedOut` until `Abort` |
+| Lock wait (writes, DDL, `Begin`, `Checkpoint`) | 5 s | `LockTimeout` (405), retryable |
+| Idle transaction (write or read-only) | 30 s | `TxnLost` state, `TransactionTimedOut` until `Abort` |
+| Snapshot age (reads, read-only transactions) | 60 s | `SnapshotTooOld` (407), retryable |
 | Shutdown | 10 s | remaining connections are closed |
 
 The Rust client's defaults are 10 s to connect and 30 s for each read and write.
 A statement that takes longer than the read timeout fails on the client side,
 even though the server finishes it. Choose timeouts above the longest statement
 you send.
+
+## Read-only transactions and snapshot reads
+
+Reads do not wait for writes, and writes do not wait for reads. A read sees
+the database as of the moment it started. The server takes no database lock for
+a read.
+
+- **Autocommit reads.** `FindById`, `Count`, `Explain`, `Stats`, `Verify`,
+  `Find`, `Aggregate`, `ListModels` and `ListIndexes` outside a transaction
+  take one snapshot for the whole request. A stream holds that snapshot until
+  its last batch is sent.
+- **`BeginRead`** (`0x43`) opens a read-only transaction. It holds one snapshot
+  across requests, so every read in it sees the same data. The reply is `Ok`,
+  and the transaction is open. `Commit` and `Abort` both end it, and `Commit`
+  answers `Ok`. Its idle timeout is 30 s, as for other transactions.
+- **Inside a read-only transaction**, a write or DDL statement gets
+  `ReadOnlyTransaction` (408), which is not retryable. The transaction stays
+  open. `Begin` or `BeginRead` gets `TransactionInProgress` (402).
+- **`Checkpoint`** from any connection gets `CheckpointBusy` (409) while a
+  snapshot is pinned below the WAL end. Inside a read-only transaction the error
+  keeps `txn_state` 1, because the transaction's own snapshot causes it. The
+  automatic checkpoints of the server do not report it.
+- **Snapshot age.** A snapshot older than 60 s gives `SnapshotTooOld` (407). For
+  a point read the check runs after the read, so a read that takes 60 s or more
+  gets 407 even though it finished. A stream gets the error after the batches
+  it already sent, with `MORE` set on them.
+
+What a driver should do:
+
+- **407 outside a transaction.** Send the same request again. It takes a new
+  snapshot. `retryable` is `true`.
+- **407 inside a read-only transaction.** The snapshot is gone and `txn_state`
+  is 3 (lost). Send `Abort`, then `BeginRead` again, then the reads. Do not
+  retry the read on the same transaction: it gets `TransactionTimedOut` (406).
+- **409.** Wait, then retry the `Checkpoint`. It does not succeed until the
+  readers end. A driver that holds a read-only transaction must send `Commit` or
+  `Abort` before it retries, because its own snapshot blocks the checkpoint. A
+  409 does not mean the data is damaged: the WAL is safe.
+- **408.** Send `Abort` (or `Commit`) to end the read-only transaction. Then
+  write in a write transaction (`Begin`) or in autocommit.
+- **Disconnecting** aborts a read-only transaction and frees its snapshot.
 
 ## Limits
 
@@ -336,8 +383,9 @@ you send.
 | `str` | 65,535 bytes |
 | Error message | 65,535 bytes; longer text is cut |
 | Connections | 128 by default. One more gets `TooManyConnections` |
-| Lock wait | 5 s |
+| Lock wait (writes, DDL, `Begin`, `Checkpoint`) | 5 s |
 | Idle transaction | 30 s |
+| Snapshot age (reads) | 60 s |
 
 ## Versioning
 

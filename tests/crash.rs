@@ -10,11 +10,15 @@
 //! Notation: `W` is the full WAL, `Ek` the byte offset where record `k` ends,
 //! `Dk` the database file after commit `k` was applied, and `n` = 5.
 //!
-//! A commit writes the record, fsyncs the WAL, writes each image in ascending
-//! page id, then sets the file length. The database is never fsynced between
-//! checkpoints, so any page of it may hold any version from `D0` to the last
-//! applied commit, or a torn mix, but never pages of a record whose WAL fsync
-//! did not finish.
+//! A commit writes the record and fsyncs the WAL. It does not touch the
+//! database file (ADR 0019). The file changes only at a checkpoint, which copies
+//! the WAL images into it and fsyncs it before it resets the WAL, and at
+//! recovery. The table below lists the files a crash can leave. Some of them
+//! are reachable only during a checkpoint, and some came from the write order
+//! before Phase 12 (ADR 0006, amendment 4). The tests build all of them by hand,
+//! because recovery must accept any of them. So any page of the file may hold any
+//! version from `D0` to the last applied commit, or a torn mix, but never pages
+//! of a record whose WAL fsync did not finish.
 //!
 //! | State | Files left by the crash                                   | Recovers to                    |
 //! |-------|-----------------------------------------------------------|--------------------------------|
@@ -151,11 +155,11 @@ fn snapshot(pager: &Pager, db: &Path, trees: &[(BTree, &Model)]) -> Result<Snaps
     })
 }
 
-/// The pool is write-back: while the pager is alive the file still holds
-/// `D0`, so `Dk` is rebuilt as `D(k-1)` with the images of record `k` written
-/// over it, `page_count` pages long. These are the bytes the Phase 3 commit
-/// wrote, and a crash can leave this file (every dirty frame evicted or written
-/// back, WAL not yet reset).
+/// The database file changes only at checkpoint and recovery (ADR 0006
+/// amendment 4): while the pager is alive the file still holds `D0`, so `Dk`
+/// is rebuilt as `D(k-1)` with the images of record `k` written over it,
+/// `page_count` pages long. A crash can leave this file when a checkpoint or a
+/// recovery has copied the first `k` records and the WAL is not yet reset.
 fn rebuild_databases(snaps: &mut [Snapshot], images: &[Vec<(PageId, Vec<u8>)>]) -> Result<()> {
     for (k, record) in images.iter().enumerate() {
         let mut db = snaps.get(k).context("snap")?.db.clone();

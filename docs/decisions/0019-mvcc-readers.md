@@ -1,6 +1,6 @@
 # 0019. MVCC readers
 
-- Status: proposed
+- Status: accepted (Phase 12, step 12, 2026-12-22)
 - Date: 2026-12-15
 
 ## Context
@@ -242,3 +242,69 @@ this ADR was written.
 - **Platform.** The new code uses only `std` and the existing unix positional
   I/O (`FileExt`). It adds no platform-specific code. The cross-platform open
   decision in CLAUDE.md section 10 still applies.
+
+## Amendments
+
+### Amendment 1: implementation notes (2026-12-22)
+
+The decisions above stand. This amendment records how the code differs from
+the plan in `docs/roadmap/phase-12-mvcc-readers.md`, or adds detail that the
+plan did not give. It was checked against `src/storage/pager/`, `src/catalog/`,
+`src/server/`, `src/protocol/` and `src/cmd/`, `src/bin/` at commit `265f263`,
+the last code commit of Phase 12.
+
+a. **Test files (step 3).** The new proptest is `tests/pager_wal_model.rs`.
+   `tests/pager_model.rs` already existed and changed in step 4. The five Q9 tests
+   (`pager_disk`, `pager_pool`, and three in `pager_freelist`) got their
+   checkpoint in step 3, not step 4. Step 4 added more checkpoints in
+   `pager_atomic` and `pager_pool`.
+b. **Eviction (step 4).** Write-back on eviction is removed. Eviction drops a
+   clean frame and never writes. `PoolStats::write_backs` keeps its name and
+   counts the page writes made by checkpoints (Q10).
+c. **Horizon (steps 5 and 6).** The public type is `Horizon { header, end_lsn }`,
+   which is `Copy`. The registry does not sit in it. A private `HorizonState`
+   holds the published `Horizon` and the `ReaderRegistry` under one `Mutex`, so
+   a pin and a checkpoint see the same `end_lsn`. The ADR wrote
+   `Horizon.readers`. `Pager::horizon()` is the accessor. `PoolBusy` is removed.
+d. **Pool frames and LSNs (step 6).** A pool frame carries the LSN of its image.
+   A frame is visible to a snapshot `S` if its LSN is below `S`. A frame read
+   from the database file has LSN 0.
+e. **Checkpoint per trigger (step 6).** The explicit `checkpoint()` returns
+   `CheckpointBusy` while a snapshot is pinned below the WAL end. The threshold
+   check after a commit defers silently. `sync()` defers and returns `Ok`.
+   `Drop` runs it on a best-effort basis. The checkpoint holds the index write
+   lock across the WAL reset and the index clear. It republishes the horizon
+   after the reset.
+f. **Read views (step 7).** `ReadView<'p>` and the `ReadSource` trait live in
+   `src/catalog/view.rs`. The query functions take `&impl ReadSource`, which
+   `ReadView`, `DbSnapshot` and `Database` implement. `verify_freelist` is a
+   free function over `&dyn PageRead`. `PageRead` itself is unchanged. `Stats`
+   reads the pool counters through `ReadHandle::pool_stats()`.
+g. **Filling the pool (step 8).** A reader inserts a page only if
+   `index.latest(P)` equals the LSN of the version it read. Zero means "no WAL
+   image". The insert uses `insert_if_absent`, so a frame that is already there
+   is never replaced by a reader. The test inspectors `pool_frame_lsn` and
+   `wal_latest_lsn` are `#[doc(hidden)]`.
+h. **Server reads (step 9).** A read outside a write transaction no longer waits
+   for the writer. `FaultHook::on_read` runs for reads served from a snapshot.
+   On shutdown the final checkpoint polls for up to 5 s for readers to leave.
+   If a reader is still pinned, the server skips the checkpoint and reports
+   `checkpointed: false`. Nothing is lost, because the WAL is durable and the
+   next open recovers it.
+i. **Snapshot age (step 10).** The age is checked at the end of a point read.
+   The check includes the time the scan took. So a point read that runs longer
+   than `max_snapshot_age` always gets `SnapshotTooOld` (407). The owner
+   accepted this (option A). Streams check the age before each batch. The
+   comparison is `>=`, so the limit is inclusive. A snapshot stream drops its
+   snapshot before it sends its last batch and `Done`.
+j. **Read-only transactions (step 11).** The opcode is `BEGIN_READ` = `0x43`.
+   Code 408 `ReadOnlyTransaction` is not retryable. Code 409 `CheckpointBusy`
+   is retryable. When the snapshot age expires inside a read-only transaction,
+   the request gets 407 with `txn_state` `Lost`, and every later request gets
+   406 until `Abort`. `Checkpoint` inside a read-only transaction goes through
+   the writer and gets 409. The transaction stays open. A nested `Begin` or
+   `BeginRead` gets 402. `Commit` and `Abort` both end the transaction. The
+   REPL refuses `begin-read`, and only `se-client` has it.
+k. **References.** The chapter and section names of _Database Internals_ in this
+   ADR and in the plan were cited from memory. They were not checked against
+   the book.

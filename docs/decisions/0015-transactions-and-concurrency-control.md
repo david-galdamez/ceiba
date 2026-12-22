@@ -314,3 +314,18 @@ stand. These notes record where the implementation differs from the plan.
   (`src/storage/pager/disk.rs`). `WouldBlock` becomes `PagerError::Locked`,
   and any other error stays an I/O error. The lock is advisory on unix and
   mandatory on Windows (CLAUDE.md section 10).
+
+### Amendment 2: the file lock while snapshots live (Phase 12)
+
+ADR 0019 adds snapshots. The decisions above stand. Two points change.
+
+- **The file lock lasts as long as a snapshot does.** The lock of section 4 is
+  taken on the database `File`. That `File` lives in `Arc<Shared>`, and every
+  `ReadHandle` and `DbSnapshot` holds that `Arc`. So a snapshot that outlives
+  the writer keeps the file open and locked. `Pager::open` on the same path then
+  returns `PagerError::Locked`, in the same process too. The test
+  `a_snapshot_outlives_the_pager` checks this.
+- **Reads leave the database lock.** Idle reads and streams in the server run on
+  snapshots and take no database lock (ADR 0017, amendment 2). Writes, DDL,
+  `Begin` and `Checkpoint` still take it, as section 2 and section 9 say.
+  `Verify` runs on a snapshot (ADR 0019, Q14).

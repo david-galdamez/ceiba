@@ -8,15 +8,16 @@ full document database: MongoDB-style JSON-like documents, collections with
 validation, secondary indexes, ACID transactions, a binary TCP protocol, and
 eventually vector tables for similarity search.
 
-> **Status:** Phases 0 to 11 are done: an on-disk pager with a buffer pool, a
+> **Status:** Phases 0 to 12 are done: an on-disk pager with a buffer pool, a
 > persistent B+Tree behind a `StorageEngine` trait, a write-ahead log that makes
 > every B+Tree operation atomic and durable across crashes, a binary document
 > format with a UUID v7 `_id` and JSON input and output, a catalog of models with
 > per-model validation schemas, JSON filters and projections, partial updates
 > with `delete_many`, secondary indexes (single-field, compound and unique,
 > with index scans in queries), multi-document ACID transactions, and an async
-> TCP server with a binary protocol, a client library and a client binary. Tested
-> through a REPL and over the network. Nothing here is production-ready. The
+> TCP server with a binary protocol, a client library and a client binary. Readers
+> run on snapshots next to the single writer (Phase 12). Tested through a REPL
+> and over the network. Nothing here is production-ready. The
 > project has no final name yet.
 
 ---
@@ -167,10 +168,11 @@ OK
 `Database::{begin, commit, abort, in_transaction}` and `transaction(closure)`,
 which commits on `Ok` and aborts on `Err`.
 
-- **Isolation.** Transactions are serializable by serial execution: one
-  transaction runs at a time, under a database-level exclusive lock. Readers
-  do not run beside a writer yet. Snapshot readers come with MVCC, the next
-  concurrency step.
+- **Isolation.** Write transactions are serializable by serial execution: one
+  writer runs at a time, under a database-level exclusive lock. Reads run on
+  snapshots (ADR 0019), so a read does not wait for a write, and it sees the
+  database as of its start. Snapshot isolation is used for reads only. There is
+  still one writer.
 - **Commit.** A commit writes one WAL record with every page the transaction
   changed. Nothing reaches the database file before the commit (no-steal), and
   `begin` and `abort` write nothing.
@@ -242,7 +244,7 @@ implementations (for example an LSM-Tree) can be tried later.
 | 9     | [ACID transactions: multi-document, serializable, one database-level lock](docs/roadmap/phase-9-transactions.md) | Done        |
 | 10    | [Aggregation pipeline: $match, $project, $sort, $skip, $limit, $count, $group](docs/roadmap/phase-10-aggregation.md) | Done |
 | 11    | [Async TCP server (tokio), binary wire protocol, separate client binary](docs/roadmap/phase-11-server.md) | Done |
-| 12    | [MVCC readers: snapshot reads that do not block the single writer](docs/roadmap/phase-12-mvcc-readers.md) | In progress |
+| 12    | [MVCC readers: snapshot reads that do not block the single writer](docs/roadmap/phase-12-mvcc-readers.md) | Done        |
 | 13    | Vector tables with an approximate nearest-neighbor index (e.g. HNSW)      | Future      |
 
 ## Getting started
@@ -418,9 +420,17 @@ connection until `commit` or `abort`, so other connections wait for it, for up t
 5 s. A transaction with no request for 30 s is aborted. Disconnecting aborts it
 too.
 
+**Snapshot reads.** Reads run on a snapshot and take no database lock, so a
+read does not wait for a write. A snapshot older than 60 s gets `SnapshotTooOld`
+(retryable). `se-client` has `begin-read`, which keeps one snapshot across
+requests until `commit` or `abort`. A checkpoint reports busy while a reader
+holds an old snapshot.
+
 **Stopping.** Ctrl-C stops the server, and so does SIGTERM on unix. The server
 stops accepting, gives each connection 10 s to finish its request, aborts the
-transactions that are still open, and checkpoints the WAL before it exits.
+transactions that are still open, and checkpoints the WAL before it exits. If a
+reader still holds a snapshot after 5 s, the checkpoint is skipped. The WAL keeps
+the data, and the next start recovers it.
 
 A client for another language can follow the
 [wire protocol guide](docs/guides/wire-protocol.md).

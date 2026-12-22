@@ -424,3 +424,38 @@ of this ADR are extended:
 
 No format ADR is needed: the WAL `kind` byte and the record layout are the same.
 See ADR 0015 (options 5, 6 and 9).
+
+## Amendment 4 (2026-12-22): checkpoint and write order (Phase 12)
+
+ADR 0019 (MVCC readers) changes when the database file is written. The WAL
+format, the record layout, recovery and the commit rule do not change. Three
+points of this ADR are extended:
+
+- **Commit does not touch the database file.** A commit appends and fsyncs the
+  WAL, indexes the images, installs clean frames in the buffer pool and
+  publishes the horizon. It does not write the file and does not set its
+  length. ADR 0007 said that a commit set the length. It no longer does.
+- **Checkpoint copies from the WAL.** The checkpoint runs in this order:
+  1. set the file length from the committed header;
+  2. copy the newest WAL image of each indexed page into the file, checking
+     each checksum;
+  3. fsync the file (in `SyncMode::Full`);
+  4. reset the WAL under the index write lock: rewrite the header with
+     `base_lsn` set to the old `next_lsn`, fsync, truncate to the header;
+  5. clear the WAL index and republish the horizon.
+
+  Steps 2 to 4 of the Checkpoint section above are the reset. They run after
+  the database fsync, so the WAL is never truncated before the file is durable.
+- **A crash during the backfill is repaired by replay.** The WAL is not changed
+  until the reset. A crash anywhere in step 1 to 3 leaves some pages of the
+  file newer than before, with the full WAL still there. Recovery replays the
+  records into the file. Replay writes the same images, so the result is the
+  same as a checkpoint that finished.
+
+The trigger rules are the same, with one addition. While a snapshot is pinned
+below the WAL end, a checkpoint does not run. The explicit call returns
+`CheckpointBusy`. The threshold check, `sync()` and `Drop` defer silently
+(ADR 0019). Recovery still checkpoints at its end, because no snapshot exists
+then.
+
+A failed backfill or reset poisons the pager, as before.

@@ -286,3 +286,36 @@ readers arrive, the pager splits into:
 Frames then move behind latches. Zero-copy frame guards, which would let the
 B+Tree read a page without copying it out of the pool, are deferred with them.
 Until then, reads copy out as before (ADR 0005 amendment 1 stays).
+
+## Amendment 2 (2026-12-22): MVCC readers (Phase 12)
+
+ADR 0019 (MVCC readers) changes the pool. This amendment reverses the
+invariant above and changes the read path, the commit and the write-back.
+
+- **The invariant is reversed.** Reads may look in the WAL. A snapshot read takes
+  the pool frame if its image is visible to the snapshot, else the newest WAL
+  image visible to it (found through the WAL index), else the database file.
+  "Reads never look in the WAL" no longer holds.
+- **Every frame is clean.** The pool holds no dirty frames. Eviction drops a
+  victim and never writes. Only checkpoint and recovery write the database
+  file. `PoolStats::write_backs` counts the page writes of checkpoints. Uncommitted
+  pages still live in the operation's map (no-steal, unchanged).
+- **Frames carry an LSN.** A frame stores the LSN of the WAL record that holds
+  its image, or 0 for an image read from the file. A frame is visible to a
+  snapshot `S` if its LSN is below `S`. A frame holds one version, so an older
+  snapshot misses it and reads the WAL.
+- **Readers fill the pool (Q13).** A reader adds a clean frame only if the
+  version it read is `index.latest(P)`. The check runs under the pool lock, with
+  the WAL index read lock taken second. The insert never replaces a frame that
+  is already there (`insert_if_absent`), so a reader cannot put back an old
+  version.
+- **Capacity 0 has no write-through.** Commit writes nothing to the file, so
+  tests that read the raw file checkpoint first (ADR 0019, Q9).
+- **Shared state.** `RefCell` becomes `std::sync::Mutex` inside `Arc<Shared>`,
+  so the pager is `Send + Sync`. A poisoned lock is reported as
+  `PagerError::Poisoned`.
+- **Commit installs frames after indexing.** A commit adds its WAL index entries
+  first, then installs its clean frames under the pool lock, then publishes the
+  horizon (ADR 0019, commit order).
+
+The read copy-out rule (amendment 1 above) stays.

@@ -378,3 +378,23 @@ i. **Limits as sent.** `HelloOk` announces `max_frame_body` = 16,842,752 bytes
 j. **Client checks.** The client accepts a `HelloOk` only when its version is inside
    the range it offered (`BadHandshake` otherwise). `Client::call` accepts request
    id 0 only on an `Error` frame. The cursor accepts id 0 on any frame of a stream.
+
+### Amendment 2: read-only transactions and new codes (2026-12-22)
+
+Version 1 stays. ADR 0018 allows new opcodes and error codes within a version,
+and this amendment adds them. Nothing else changes.
+
+a. **Opcode.** `BeginRead` is `0x43`. It has no body and its reply is `Ok`. The
+   request opcodes are now 26.
+b. **Codes.** 407 `SnapshotTooOld` is retryable. A read outlived the server's
+   snapshot age (60 s). 408 `ReadOnlyTransaction` is not retryable. A write or
+   DDL statement was sent inside a read-only transaction. 409 `CheckpointBusy`
+   is retryable. An explicit checkpoint found a snapshot pinned below the WAL
+   end. The error codes are now 47. The retryable codes are 405, 407 and 409.
+c. **Transaction state.** Inside a read-only transaction, an expired snapshot
+   gives 407 with `txn_state` 3 (lost). Every later request except `Abort`
+   then gets 406. A read-only transaction in state 1 (open) keeps its snapshot
+   for later requests. A write gets 408 and the transaction stays open.
+d. **Tables and guide.** The error table of ADR 0018 and the guide
+   (`docs/guides/wire-protocol.md`) match `src/protocol/error.rs` and
+   `src/protocol/request.rs` at commit `265f263`.

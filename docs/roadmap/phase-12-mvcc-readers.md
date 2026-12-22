@@ -1,8 +1,10 @@
 # Phase 12: MVCC readers
 
-Status: planned. ADR 0019 (MVCC readers) is proposed. The steps below are each
-one commit on `feat/mvcc-readers`, in order. Owner decisions Q1 to Q16 are
-approved (see below).
+Status: done. ADR 0019 (MVCC readers) is accepted, with implementation notes of
+2026-12-22. Amendments of 2026-12-22 to ADR 0006 (am. 4), 0007 (am. 2), 0015
+(am. 2), 0017 (am. 2) and 0018 (am. 2). The steps below were each one commit on
+`feat/mvcc-readers`, in order. Owner decisions Q1 to Q16 are approved (see
+below).
 
 Goal: readers do not block the single writer, and the writer does not block
 readers. Reads run on a snapshot. Autocommit reads take one snapshot per
@@ -151,7 +153,7 @@ Each step is one commit on `feat/mvcc-readers`, in order. Each commit passes
 | 9 | Server reads on snapshots | Idle reads and streams run on snapshots without the mutex; `feat(server): serve reads and streams from snapshots` | Ch. 5 (isolation levels) | Done |
 | 10 | Snapshot age | `max_snapshot_age` 60 s, `SnapshotTooOld`; `feat(server): bound snapshot age` | Ch. 5 (checkpoints) | Done |
 | 11 | Read-only transactions | `BeginRead`, `ReadOnlyTransaction` (408), `CheckpointBusy` (409), client `begin_read`, `se-client begin-read`; `feat(protocol): add read-only transactions` | Ch. 5 (isolation levels) | Done |
-| 12 | Docs | ADR 0019 accepted; amendments to ADR 0006 (am. 4), 0007 (am. 2), 0015 (am. 2), 0017 (am. 2), 0018 (am. 2); README and the wire protocol guide; `docs: close phase 12 MVCC readers` | n/a | Planned |
+| 12 | Docs | ADR 0019 accepted; amendments to ADR 0006 (am. 4), 0007 (am. 2), 0015 (am. 2), 0017 (am. 2), 0018 (am. 2); README and the wire protocol guide; `docs: close phase 12 MVCC readers` | n/a | Done |
 
 ### Step 0: ADR and roadmap
 
@@ -304,6 +306,27 @@ Each step is one commit on `feat/mvcc-readers`, in order. Each commit passes
 - No change to the WAL format, the file header, the document format, the node
   format or the protocol version.
 
+## Known limits
+
+- **Checkpoint starvation.** A reader that holds an old snapshot keeps the WAL
+  from being reset, so the WAL grows. The server bounds this with
+  `max_snapshot_age` (60 s). The library has no bound: a `DbSnapshot` lives as
+  long as its owner keeps it.
+- **Whole-WAL replay.** Recovery replays the whole WAL. The WAL index is empty
+  after `open`, and a checkpoint copies all of the WAL or none of it (Q4).
+- **No cross-process readers.** Readers are threads and tasks in one process.
+  A second process still uses the file lock of ADR 0015, and it gets `Locked`.
+- **The file lock lingers.** A snapshot keeps the database file open, and so
+  locked, after the writer is gone (ADR 0015, amendment 2).
+- **Long point reads get 407.** A point read or `Verify` that takes longer than
+  `max_snapshot_age` gets `SnapshotTooOld`, because the check includes the scan
+  (ADR 0019, step 10). A long stream gets it before its next batch.
+- **Shutdown can skip the checkpoint.** If a reader still holds a snapshot after
+  5 s, the final checkpoint is skipped and `checkpointed` is `false`. Nothing is
+  lost (ADR 0017, amendment 2).
+- **Shared pool counters.** `Stats` and `write_backs` count the writer and every
+  reader together.
+
 ## Risks to watch
 
 - **Write order.** The database file lags the WAL. Every crash test that reads
@@ -352,8 +375,8 @@ Reading for this phase (_Database Internals_, Alex Petrov):
 - SQLite `wal.c`: the header comment describes the WAL index, the readers' marks
   and the checkpoint. The design of option C follows it, inside one process.
 
-Chapter and section names are cited from memory. Check them against the book
-before the ADR is accepted.
+Chapter and section names were cited from memory. They were not checked against
+the book.
 
 Related decisions:
 
