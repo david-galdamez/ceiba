@@ -2,10 +2,10 @@
 //! accepted forms, error paths and no panics on random objects.
 
 use anyhow::{Result, bail, ensure};
+use ceiba::document::DocumentRef;
+use ceiba::query::update::Update;
+use ceiba::query::{MAX_PATH_SEGMENTS, MAX_UPDATE_PATHS, QueryError, parse_json};
 use proptest::prelude::*;
-use storage_engine_rs::document::DocumentRef;
-use storage_engine_rs::query::update::Update;
-use storage_engine_rs::query::{MAX_PATH_SEGMENTS, MAX_UPDATE_PATHS, QueryError, parse_json};
 
 /// Parses `json` as an update and checks it.
 fn check(json: &str) -> Result<Result<(), QueryError>> {

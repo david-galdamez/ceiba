@@ -10,10 +10,10 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Result, ensure};
-use storage_engine_rs::storage::pager::disk::{Pager, PagerOptions};
-use storage_engine_rs::storage::pager::types::{PageId, PageSize};
-use storage_engine_rs::storage::wal::format::HEADER_SIZE;
-use storage_engine_rs::storage::wal::log::{SyncMode, wal_path};
+use ceiba::storage::pager::disk::{Pager, PagerOptions};
+use ceiba::storage::pager::types::{PageId, PageSize};
+use ceiba::storage::wal::format::HEADER_SIZE;
+use ceiba::storage::wal::log::{SyncMode, wal_path};
 
 const PS: usize = 512;
 
@@ -220,7 +220,7 @@ fn a_crash_with_a_snapshot_open_and_a_checkpoint_deferred_recovers_the_last_comm
         // The deferred checkpoint: explicit says busy, `sync` says nothing.
         ensure!(matches!(
             pager.checkpoint(),
-            Err(storage_engine_rs::storage::pager::error::PagerError::CheckpointBusy)
+            Err(ceiba::storage::pager::error::PagerError::CheckpointBusy)
         ));
         pager.sync()?;
         ensure!(
@@ -240,7 +240,7 @@ fn a_crash_with_a_snapshot_open_and_a_checkpoint_deferred_recovers_the_last_comm
 
         // The live snapshot is unaffected.
         let mut buf = vec![0u8; PS];
-        storage_engine_rs::storage::pager::read::PageRead::read_page(&snapshot, id, &mut buf)?;
+        ceiba::storage::pager::read::PageRead::read_page(&snapshot, id, &mut buf)?;
         ensure!(buf.get(100) == Some(&1), "frames {frames}");
     }
     Ok(())

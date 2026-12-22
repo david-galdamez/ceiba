@@ -1,10 +1,10 @@
 //! Tests for the model descriptor (Phase 6, step 5; ADR 0010).
 
 use anyhow::ensure;
-use storage_engine_rs::catalog::CatalogError;
-use storage_engine_rs::catalog::descriptor::{Descriptor, encode};
-use storage_engine_rs::document::{DocumentBuilder, Value};
-use storage_engine_rs::storage::pager::types::PageId;
+use ceiba::catalog::CatalogError;
+use ceiba::catalog::descriptor::{Descriptor, encode};
+use ceiba::document::{DocumentBuilder, Value};
+use ceiba::storage::pager::types::PageId;
 
 fn encoded(root: u32, schema: Option<&str>) -> anyhow::Result<Vec<u8>> {
     let mut out = Vec::new();

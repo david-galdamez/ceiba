@@ -4,9 +4,9 @@
 use std::cmp::Ordering;
 
 use anyhow::{Context, ensure};
+use ceiba::document::order::{bracket, compare, identical, same_value};
+use ceiba::document::{DocumentBuilder, DocumentRef, TYPE_NAMES, Uuid, Value};
 use proptest::prelude::*;
-use storage_engine_rs::document::order::{bracket, compare, identical, same_value};
-use storage_engine_rs::document::{DocumentBuilder, DocumentRef, TYPE_NAMES, Uuid, Value};
 
 #[path = "support/doc_model.rs"]
 mod doc_model;

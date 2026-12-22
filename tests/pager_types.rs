@@ -10,9 +10,9 @@
 //!   is never the target of a link (ADR 0003). It decodes to `None`.
 
 use anyhow::{Context, ensure};
+use ceiba::storage::pager::error::PageError;
+use ceiba::storage::pager::types::{PageId, PageSize};
 use proptest::prelude::*;
-use storage_engine_rs::storage::pager::error::PageError;
-use storage_engine_rs::storage::pager::types::{PageId, PageSize};
 
 // ---------------------------------------------------------------------------
 // PageSize

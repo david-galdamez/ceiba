@@ -8,14 +8,14 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
-use storage_engine_rs::catalog::Database;
-use storage_engine_rs::client::{Client, ClientConfig, ClientError, WriteResult};
-use storage_engine_rs::document::json::{JsonMode, parse_into_mode};
-use storage_engine_rs::document::{DocumentBuilder, DocumentRef, Uuid, Value};
-use storage_engine_rs::protocol::{ErrorCode, FindRequest};
-use storage_engine_rs::query::parse_json;
-use storage_engine_rs::server::{Server, ServerConfig, ServerHandle};
-use storage_engine_rs::storage::pager::disk::PagerOptions;
+use ceiba::catalog::Database;
+use ceiba::client::{Client, ClientConfig, ClientError, WriteResult};
+use ceiba::document::json::{JsonMode, parse_into_mode};
+use ceiba::document::{DocumentBuilder, DocumentRef, Uuid, Value};
+use ceiba::protocol::{ErrorCode, FindRequest};
+use ceiba::query::parse_json;
+use ceiba::server::{Server, ServerConfig, ServerHandle};
+use ceiba::storage::pager::disk::PagerOptions;
 use tempfile::TempDir;
 
 /// A server on a temporary database and a loopback port chosen by the OS.

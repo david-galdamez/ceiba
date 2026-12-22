@@ -9,13 +9,13 @@ mod db;
 use std::ops::ControlFlow;
 
 use anyhow::{Result, ensure};
+use ceiba::catalog::{CatalogError, Database, ReadSource};
+use ceiba::document::{DocumentBuilder, DocumentRef, Uuid, Value, json};
+use ceiba::query::exec::{FindOptions, count, explain, find};
+use ceiba::query::filter::Filter;
+use ceiba::query::pipeline::Pipeline;
+use ceiba::query::{aggregate, explain_aggregate, parse_json, parse_pipeline};
 use db::{new_pager, temp_db};
-use storage_engine_rs::catalog::{CatalogError, Database, ReadSource};
-use storage_engine_rs::document::{DocumentBuilder, DocumentRef, Uuid, Value, json};
-use storage_engine_rs::query::exec::{FindOptions, count, explain, find};
-use storage_engine_rs::query::filter::Filter;
-use storage_engine_rs::query::pipeline::Pipeline;
-use storage_engine_rs::query::{aggregate, explain_aggregate, parse_json, parse_pipeline};
 
 const fn id(n: u8) -> Uuid {
     Uuid::from_bytes([n; 16])

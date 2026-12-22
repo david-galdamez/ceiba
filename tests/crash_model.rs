@@ -101,17 +101,17 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use ceiba::storage::btree::{BTree, verify_file, verify_tree};
+use ceiba::storage::pager::disk::Pager;
+use ceiba::storage::pager::types::PageId;
+use ceiba::storage::wal::format::{HEADER_SIZE, LogReader, RecordRef};
+use ceiba::storage::wal::log::wal_path;
+use ceiba::storage::wal::recovery::RecoveryReport;
 use db::{PAGE_SIZE, new_pager, temp_db};
 use lookup::{ensure_missing, ensure_value, get};
 use pages::{overlay, page_at, torn};
 use proptest::prelude::*;
 use proptest::sample::Index;
-use storage_engine_rs::storage::btree::{BTree, verify_file, verify_tree};
-use storage_engine_rs::storage::pager::disk::Pager;
-use storage_engine_rs::storage::pager::types::PageId;
-use storage_engine_rs::storage::wal::format::{HEADER_SIZE, LogReader, RecordRef};
-use storage_engine_rs::storage::wal::log::wal_path;
-use storage_engine_rs::storage::wal::recovery::RecoveryReport;
 
 /// Number of distinct keys.
 const KEYS: usize = 120;

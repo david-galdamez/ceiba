@@ -48,18 +48,18 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, bail, ensure};
+use ceiba::storage::pager::disk::{Pager, PagerOptions};
+use ceiba::storage::pager::error::{PageError, PagerError};
+use ceiba::storage::pager::file_header::FileHeader;
+use ceiba::storage::pager::freelist::decode_free_page;
+use ceiba::storage::pager::slotted::{SLOT_SIZE, SLOTTED_HEADER_SIZE, SlottedPageMut};
+use ceiba::storage::pager::types::{PageId, PageSize};
+use ceiba::storage::wal::log::SyncMode;
 use common::{
     add, cells_of, check_compacted, check_free_gap_zeroed, check_invariants, empty_page, sub,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
-use storage_engine_rs::storage::pager::disk::{Pager, PagerOptions};
-use storage_engine_rs::storage::pager::error::{PageError, PagerError};
-use storage_engine_rs::storage::pager::file_header::FileHeader;
-use storage_engine_rs::storage::pager::freelist::decode_free_page;
-use storage_engine_rs::storage::pager::slotted::{SLOT_SIZE, SLOTTED_HEADER_SIZE, SlottedPageMut};
-use storage_engine_rs::storage::pager::types::{PageId, PageSize};
-use storage_engine_rs::storage::wal::log::SyncMode;
 
 /// What the model knows about one page (never page 0).
 #[derive(Debug, Clone, PartialEq, Eq)]

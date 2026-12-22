@@ -70,7 +70,7 @@ fn killed_repl_recovers_on_next_start() -> anyhow::Result<()> {
     child.wait()?;
     drop(stdin);
 
-    let wal_len = std::fs::metadata(storage_engine_rs::storage::wal::log::wal_path(&db))?.len();
+    let wal_len = std::fs::metadata(ceiba::storage::wal::log::wal_path(&db))?.len();
     anyhow::ensure!(
         wal_len > 32,
         "wal should hold the operations, len {wal_len}"

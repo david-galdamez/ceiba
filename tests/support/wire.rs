@@ -7,7 +7,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use storage_engine_rs::protocol::{BodyWriter, FrameHeader, HEADER_LEN, Request, Response};
+use ceiba::protocol::{BodyWriter, FrameHeader, HEADER_LEN, Request, Response};
 
 /// One reply frame, owned so that [`Frame::response`] can borrow from it.
 pub struct Frame {

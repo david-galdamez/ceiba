@@ -2,11 +2,11 @@ use std::io::{BufRead, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
-use storage_engine_rs::catalog::{CatalogError, Database};
-use storage_engine_rs::cli::{self, CliError, ParsedCommand};
-use storage_engine_rs::document::json::{self, JsonMode};
-use storage_engine_rs::document::{DocumentBuilder, DocumentError, DocumentRef, Uuid, Value};
-use storage_engine_rs::query::{
+use ceiba::catalog::{CatalogError, Database};
+use ceiba::cli::{self, CliError, ParsedCommand};
+use ceiba::document::json::{self, JsonMode};
+use ceiba::document::{DocumentBuilder, DocumentError, DocumentRef, Uuid, Value};
+use ceiba::query::{
     self, QueryError,
     exec::{self, FindOptions},
     filter::Filter,
@@ -14,7 +14,7 @@ use storage_engine_rs::query::{
     projection::Projection,
     update::Update,
 };
-use storage_engine_rs::storage::{
+use ceiba::storage::{
     btree::error::BTreeError,
     engine::{Direction, EngineCursor},
     pager::{disk::PagerOptions, error::PagerError},
@@ -1297,8 +1297,8 @@ mod tests {
 
     #[test]
     fn pre_catalog_file_reports_no_catalog() -> ReplResult<()> {
-        use storage_engine_rs::storage::btree::BTree;
-        use storage_engine_rs::storage::pager::disk::Pager;
+        use ceiba::storage::btree::BTree;
+        use ceiba::storage::pager::disk::Pager;
 
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("old.db");

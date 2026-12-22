@@ -484,8 +484,8 @@ impl BTree {
     ///
     /// ```compile_fail,E0502
     /// # use std::ops::Bound;
-    /// # use storage_engine_rs::storage::btree::{BTree, Direction, error::BTreeError};
-    /// # use storage_engine_rs::storage::pager::disk::Pager;
+    /// # use ceiba::storage::btree::{BTree, Direction, error::BTreeError};
+    /// # use ceiba::storage::pager::disk::Pager;
     /// fn demo(tree: BTree, pager: &mut Pager) -> Result<(), BTreeError> {
     ///     let mut cursor =
     ///         tree.range(pager, Bound::Unbounded, Bound::Unbounded, Direction::Forward)?;

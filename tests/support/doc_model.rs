@@ -6,8 +6,8 @@
 //! binary that includes it must use all of it, or `dead_code` fires.
 
 use anyhow::{Context, ensure};
+use ceiba::document::{DocumentBuilder, DocumentError, ObjectRef, Uuid, Value};
 use proptest::prelude::*;
-use storage_engine_rs::document::{DocumentBuilder, DocumentError, ObjectRef, Uuid, Value};
 
 #[derive(Debug, Clone)]
 pub enum Model {

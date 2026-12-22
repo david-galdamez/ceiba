@@ -1,11 +1,11 @@
 //! Tests for `protocol::{frame, body}` (phase 11, step 1): round trips for the
 //! header and every body primitive, and robustness on arbitrary bytes.
 
-use proptest::prelude::*;
-use storage_engine_rs::document::{DocumentBuilder, DocumentRef, Uuid};
-use storage_engine_rs::protocol::{
+use ceiba::document::{DocumentBuilder, DocumentRef, Uuid};
+use ceiba::protocol::{
     BodyReader, BodyWriter, FrameHeader, HEADER_LEN, MAX_FRAME_BODY, ProtocolError,
 };
+use proptest::prelude::*;
 
 fn fail(e: impl std::fmt::Display) -> TestCaseError {
     TestCaseError::fail(e.to_string())

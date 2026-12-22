@@ -9,18 +9,18 @@ use std::fs;
 use std::ops::Bound;
 
 use anyhow::{Context, Result, ensure};
+use ceiba::catalog::{CatalogError, Database};
+use ceiba::document::{DocumentBuilder, DocumentRef, Uuid, Value, json};
+use ceiba::query::exec::{UpdateResult, update_many, update_one};
+use ceiba::query::filter::Filter;
+use ceiba::query::update::Update;
+use ceiba::query::{QueryError, parse_json};
+use ceiba::storage::btree::BTree;
+use ceiba::storage::engine::{Direction, EngineCursor};
+use ceiba::storage::wal::format::LogReader;
+use ceiba::storage::wal::log::wal_path;
 use db::{new_pager, temp_db};
 use proptest::prelude::*;
-use storage_engine_rs::catalog::{CatalogError, Database};
-use storage_engine_rs::document::{DocumentBuilder, DocumentRef, Uuid, Value, json};
-use storage_engine_rs::query::exec::{UpdateResult, update_many, update_one};
-use storage_engine_rs::query::filter::Filter;
-use storage_engine_rs::query::update::Update;
-use storage_engine_rs::query::{QueryError, parse_json};
-use storage_engine_rs::storage::btree::BTree;
-use storage_engine_rs::storage::engine::{Direction, EngineCursor};
-use storage_engine_rs::storage::wal::format::LogReader;
-use storage_engine_rs::storage::wal::log::wal_path;
 
 const fn id(n: u16) -> Uuid {
     let [hi, lo] = n.to_be_bytes();

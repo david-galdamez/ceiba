@@ -7,7 +7,7 @@
 //! module (`#[path = "support/db.rs"] mod db;`) in the same crate root.
 
 use anyhow::Context;
-use storage_engine_rs::storage::pager::types::PageId;
+use ceiba::storage::pager::types::PageId;
 
 use crate::db::{PAGE_SIZE, page_size};
 

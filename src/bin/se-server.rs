@@ -4,12 +4,12 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
+use ceiba::catalog::{CatalogError, Database};
+use ceiba::server::{Server, ServerConfig};
+use ceiba::storage::pager::disk::PagerOptions;
+use ceiba::storage::pager::error::PagerError;
+use ceiba::storage::wal::log::wal_path;
 use clap::Parser;
-use storage_engine_rs::catalog::{CatalogError, Database};
-use storage_engine_rs::server::{Server, ServerConfig};
-use storage_engine_rs::storage::pager::disk::PagerOptions;
-use storage_engine_rs::storage::pager::error::PagerError;
-use storage_engine_rs::storage::wal::log::wal_path;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 

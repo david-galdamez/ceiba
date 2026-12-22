@@ -2,9 +2,9 @@
 //! timestamp prefix, ordering, Display/FromStr, and `now_v7`.
 
 use anyhow::ensure;
+use ceiba::document::Uuid;
 use proptest::prelude::*;
 use std::time::{SystemTime, UNIX_EPOCH};
-use storage_engine_rs::document::Uuid;
 
 fn fail(e: impl std::fmt::Display) -> TestCaseError {
     TestCaseError::fail(e.to_string())

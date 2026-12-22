@@ -15,12 +15,12 @@ mod db;
 use std::collections::BTreeMap;
 
 use anyhow::{Context, ensure};
+use ceiba::storage::btree::internal::InternalNode;
+use ceiba::storage::btree::{BTree, verify_file, verify_tree};
+use ceiba::storage::pager::disk::Pager;
+use ceiba::storage::pager::types::PageId;
 use db::{PAGE_SIZE, new_pager, temp_db};
 use proptest::prelude::*;
-use storage_engine_rs::storage::btree::internal::InternalNode;
-use storage_engine_rs::storage::btree::{BTree, verify_file, verify_tree};
-use storage_engine_rs::storage::pager::disk::Pager;
-use storage_engine_rs::storage::pager::types::PageId;
 
 fn blank() -> Vec<u8> {
     vec![0u8; PAGE_SIZE]

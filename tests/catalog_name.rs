@@ -1,8 +1,8 @@
 //! Tests for `ModelName::parse` (Phase 6, step 3): the rules of ADR 0010,
 //! `[A-Za-z][A-Za-z0-9_-]{0,63}`.
 
+use ceiba::catalog::{CatalogError, MAX_NAME_LEN, ModelName};
 use proptest::prelude::*;
-use storage_engine_rs::catalog::{CatalogError, MAX_NAME_LEN, ModelName};
 
 fn reason(name: &str) -> Option<&'static str> {
     match ModelName::parse(name) {

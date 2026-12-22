@@ -20,9 +20,9 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
-use storage_engine_rs::catalog::Database;
-use storage_engine_rs::server::{Server, ServerConfig, ServerHandle};
-use storage_engine_rs::storage::pager::disk::PagerOptions;
+use ceiba::catalog::Database;
+use ceiba::server::{Server, ServerConfig, ServerHandle};
+use ceiba::storage::pager::disk::PagerOptions;
 use tempfile::TempDir;
 
 /// A server on a temporary database and a loopback port chosen by the OS.

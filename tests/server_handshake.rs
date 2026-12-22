@@ -8,12 +8,10 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
-use storage_engine_rs::catalog::Database;
-use storage_engine_rs::protocol::{
-    ErrorCode, MAX_FRAME_BODY, Request, Response, opcode, response_opcode,
-};
-use storage_engine_rs::server::{Server, ServerConfig, ServerHandle};
-use storage_engine_rs::storage::pager::disk::PagerOptions;
+use ceiba::catalog::Database;
+use ceiba::protocol::{ErrorCode, MAX_FRAME_BODY, Request, Response, opcode, response_opcode};
+use ceiba::server::{Server, ServerConfig, ServerHandle};
+use ceiba::storage::pager::disk::PagerOptions;
 use tempfile::TempDir;
 use wire::Wire;
 

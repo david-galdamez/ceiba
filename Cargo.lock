@@ -129,6 +129,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
+name = "ceiba"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "proptest",
+ "serde",
+ "serde_json",
+ "shlex",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -580,23 +597,6 @@ checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
  "windows-sys",
-]
-
-[[package]]
-name = "storage-engine-rs"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "proptest",
- "serde",
- "serde_json",
- "shlex",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

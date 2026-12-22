@@ -8,14 +8,14 @@ mod db;
 use std::ops::ControlFlow;
 
 use anyhow::{Result, ensure};
+use ceiba::catalog::{CatalogError, Database};
+use ceiba::document::{DocumentBuilder, DocumentRef, Uuid, Value, json};
+use ceiba::query::exec::{FindOptions, count, delete_many, find, update_many};
+use ceiba::query::filter::Filter;
+use ceiba::query::parse_json;
+use ceiba::query::update::Update;
+use ceiba::storage::engine::Direction;
 use db::{new_pager, temp_db};
-use storage_engine_rs::catalog::{CatalogError, Database};
-use storage_engine_rs::document::{DocumentBuilder, DocumentRef, Uuid, Value, json};
-use storage_engine_rs::query::exec::{FindOptions, count, delete_many, find, update_many};
-use storage_engine_rs::query::filter::Filter;
-use storage_engine_rs::query::parse_json;
-use storage_engine_rs::query::update::Update;
-use storage_engine_rs::storage::engine::Direction;
 
 const fn id(n: u16) -> Uuid {
     let [hi, lo] = n.to_be_bytes();

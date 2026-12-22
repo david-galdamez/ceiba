@@ -6,10 +6,10 @@
 //! entry = `tag u8 | key_len u16 | key_off u32 | value_off u32 | value_len u32`.
 
 use anyhow::{Context, ensure};
-use proptest::prelude::*;
-use storage_engine_rs::document::{
+use ceiba::document::{
     ArrayRef, DocumentError, DocumentRef, MAX_DEPTH, MAX_DOCUMENT_SIZE, ObjectRef, Uuid, Value,
 };
+use proptest::prelude::*;
 
 fn fail(e: impl std::fmt::Display) -> TestCaseError {
     TestCaseError::fail(e.to_string())

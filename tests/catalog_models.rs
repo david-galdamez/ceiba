@@ -6,13 +6,13 @@
 mod db;
 
 use anyhow::{Context, ensure};
+use ceiba::catalog::{CatalogError, Database};
+use ceiba::document::{DocumentBuilder, DocumentRef, Uuid, Value, json};
+use ceiba::storage::btree::BTree;
+use ceiba::storage::pager::disk::PagerOptions;
+use ceiba::storage::pager::types::PageId;
+use ceiba::storage::wal::log::SyncMode;
 use db::{PAGE_SIZE, new_pager, page_size, temp_db};
-use storage_engine_rs::catalog::{CatalogError, Database};
-use storage_engine_rs::document::{DocumentBuilder, DocumentRef, Uuid, Value, json};
-use storage_engine_rs::storage::btree::BTree;
-use storage_engine_rs::storage::pager::disk::PagerOptions;
-use storage_engine_rs::storage::pager::types::PageId;
-use storage_engine_rs::storage::wal::log::SyncMode;
 
 fn options() -> anyhow::Result<PagerOptions> {
     Ok(PagerOptions {
@@ -201,7 +201,7 @@ fn drop_frees_every_page_of_the_model() -> anyhow::Result<()> {
     let free_before = db.engine().pager().free_page_count();
     let gone_pages = {
         let tree = db.engine().open_tree(PageId::new(gone))?;
-        let stats = storage_engine_rs::storage::btree::verify_tree(db.engine().pager(), tree)?;
+        let stats = ceiba::storage::btree::verify_tree(db.engine().pager(), tree)?;
         ensure!(stats.height >= 2 && stats.overflow_pages > 0, "{stats:?}");
         stats.node_pages + stats.overflow_pages
     };

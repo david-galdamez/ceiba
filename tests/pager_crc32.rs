@@ -13,8 +13,8 @@
 //! independent implementation.
 
 use anyhow::ensure;
+use ceiba::storage::pager::crc32::{Crc32, crc32};
 use proptest::prelude::*;
-use storage_engine_rs::storage::pager::crc32::{Crc32, crc32};
 
 /// Checks `crc32(input) == expected` with a readable error message.
 fn check(input: &[u8], expected: u32) -> anyhow::Result<()> {

@@ -13,12 +13,12 @@
 use std::ops::Bound;
 
 use anyhow::ensure;
-use storage_engine_rs::storage::btree::internal::InternalNode;
-use storage_engine_rs::storage::btree::leaf::LeafNode;
-use storage_engine_rs::storage::btree::overflow::read_value;
-use storage_engine_rs::storage::btree::{BTree, Direction, verify_tree};
-use storage_engine_rs::storage::pager::disk::Pager;
-use storage_engine_rs::storage::pager::types::PageId;
+use ceiba::storage::btree::internal::InternalNode;
+use ceiba::storage::btree::leaf::LeafNode;
+use ceiba::storage::btree::overflow::read_value;
+use ceiba::storage::btree::{BTree, Direction, verify_tree};
+use ceiba::storage::pager::disk::Pager;
+use ceiba::storage::pager::types::PageId;
 
 /// A descent deeper than this is a cycle, not a tree.
 const MAX_DEPTH: usize = 40;

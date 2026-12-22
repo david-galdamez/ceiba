@@ -27,17 +27,15 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
+use ceiba::storage::pager::crc32::crc32;
+use ceiba::storage::pager::disk::{Pager, PagerOptions};
+use ceiba::storage::pager::error::{PageError, PagerError};
+use ceiba::storage::pager::file_header::FileHeader;
+use ceiba::storage::pager::freelist::{decode_free_page, encode_free_page};
+use ceiba::storage::pager::page::{PageType, page_lsn, page_type, set_page_lsn, set_page_type};
+use ceiba::storage::pager::types::{PageId, PageSize};
 use proptest::prelude::*;
 use proptest::sample::Index;
-use storage_engine_rs::storage::pager::crc32::crc32;
-use storage_engine_rs::storage::pager::disk::{Pager, PagerOptions};
-use storage_engine_rs::storage::pager::error::{PageError, PagerError};
-use storage_engine_rs::storage::pager::file_header::FileHeader;
-use storage_engine_rs::storage::pager::freelist::{decode_free_page, encode_free_page};
-use storage_engine_rs::storage::pager::page::{
-    PageType, page_lsn, page_type, set_page_lsn, set_page_type,
-};
-use storage_engine_rs::storage::pager::types::{PageId, PageSize};
 use tempfile::TempDir;
 
 /// Page sizes allowed by ADR 0001 that the tests cover: smallest, default, largest.

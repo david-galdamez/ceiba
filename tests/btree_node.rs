@@ -14,12 +14,12 @@
 //! written as literals (little-endian).
 
 use anyhow::ensure;
-use storage_engine_rs::storage::btree::error::NodeError;
-use storage_engine_rs::storage::btree::node::{
+use ceiba::storage::btree::error::NodeError;
+use ceiba::storage::btree::node::{
     LeafCell, ValueRef, decode_leaf_cell, fits_inline, leaf_cell_len, max_key_len,
     max_node_cell_len, min_node_fill, usable_space,
 };
-use storage_engine_rs::storage::pager::types::{PageId, PageSize};
+use ceiba::storage::pager::types::{PageId, PageSize};
 
 fn size(bytes: u32) -> anyhow::Result<PageSize> {
     Ok(PageSize::new(bytes)?)

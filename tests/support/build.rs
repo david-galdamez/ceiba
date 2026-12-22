@@ -9,13 +9,13 @@
 //! includes it must use all of it, or `dead_code` fires.
 
 use anyhow::Context;
-use storage_engine_rs::storage::btree::error::NodeError;
-use storage_engine_rs::storage::btree::internal::InternalNodeMut;
-use storage_engine_rs::storage::btree::leaf::LeafNodeMut;
-use storage_engine_rs::storage::btree::node::ValueRef;
-use storage_engine_rs::storage::pager::disk::Pager;
-use storage_engine_rs::storage::pager::error::PageError;
-use storage_engine_rs::storage::pager::types::PageId;
+use ceiba::storage::btree::error::NodeError;
+use ceiba::storage::btree::internal::InternalNodeMut;
+use ceiba::storage::btree::leaf::LeafNodeMut;
+use ceiba::storage::btree::node::ValueRef;
+use ceiba::storage::pager::disk::Pager;
+use ceiba::storage::pager::error::PageError;
+use ceiba::storage::pager::types::PageId;
 
 use crate::shape::blank;
 

@@ -24,16 +24,14 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, ensure};
+use ceiba::storage::btree::error::NodeError;
+use ceiba::storage::btree::leaf::{LeafNode, LeafNodeMut};
+use ceiba::storage::btree::node::{ValueRef, fits_inline, max_key_len, max_node_cell_len};
+use ceiba::storage::pager::error::PageError;
+use ceiba::storage::pager::page::PageType;
+use ceiba::storage::pager::slotted::SlottedPageMut;
+use ceiba::storage::pager::types::{PageId, PageSize};
 use proptest::prelude::*;
-use storage_engine_rs::storage::btree::error::NodeError;
-use storage_engine_rs::storage::btree::leaf::{LeafNode, LeafNodeMut};
-use storage_engine_rs::storage::btree::node::{
-    ValueRef, fits_inline, max_key_len, max_node_cell_len,
-};
-use storage_engine_rs::storage::pager::error::PageError;
-use storage_engine_rs::storage::pager::page::PageType;
-use storage_engine_rs::storage::pager::slotted::SlottedPageMut;
-use storage_engine_rs::storage::pager::types::{PageId, PageSize};
 
 // Offsets written here independently of the code (ADR 0003 and 0005).
 const OFF_TYPE: usize = 4;

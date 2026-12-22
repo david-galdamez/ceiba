@@ -17,14 +17,12 @@
 //! - Random bytes never make `decode` panic.
 
 use anyhow::{Context, ensure};
+use ceiba::storage::pager::codec::{write_bytes, write_u8, write_u16, write_u32};
+use ceiba::storage::pager::error::PageError;
+use ceiba::storage::pager::file_header::{FILE_HEADER_END, FORMAT_VERSION, FileHeader, MAGIC};
+use ceiba::storage::pager::page::{PageType, page_lsn, page_type, set_page_lsn};
+use ceiba::storage::pager::types::{PageId, PageSize};
 use proptest::prelude::*;
-use storage_engine_rs::storage::pager::codec::{write_bytes, write_u8, write_u16, write_u32};
-use storage_engine_rs::storage::pager::error::PageError;
-use storage_engine_rs::storage::pager::file_header::{
-    FILE_HEADER_END, FORMAT_VERSION, FileHeader, MAGIC,
-};
-use storage_engine_rs::storage::pager::page::{PageType, page_lsn, page_type, set_page_lsn};
-use storage_engine_rs::storage::pager::types::{PageId, PageSize};
 
 // Field offsets, written here independently of the implementation.
 const OFF_PAGE_TYPE: usize = 4;

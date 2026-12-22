@@ -28,15 +28,15 @@ use std::cmp::Ordering;
 use std::ops::ControlFlow;
 
 use anyhow::{Result, bail, ensure};
+use ceiba::catalog::Database;
+use ceiba::document::order::{compare, identical};
+use ceiba::document::{DocumentBuilder, DocumentRef, Uuid, Value, json};
+use ceiba::query::filter::Filter;
+use ceiba::query::pipeline::Pipeline;
+use ceiba::query::projection::Projection;
+use ceiba::query::{aggregate, parse_json, parse_pipeline};
 use db::{new_pager, temp_db};
 use proptest::prelude::*;
-use storage_engine_rs::catalog::Database;
-use storage_engine_rs::document::order::{compare, identical};
-use storage_engine_rs::document::{DocumentBuilder, DocumentRef, Uuid, Value, json};
-use storage_engine_rs::query::filter::Filter;
-use storage_engine_rs::query::pipeline::Pipeline;
-use storage_engine_rs::query::projection::Projection;
-use storage_engine_rs::query::{aggregate, parse_json, parse_pipeline};
 
 // ---------------------------------------------------------------- documents
 

@@ -4,7 +4,7 @@
 use std::{fs, path::Path};
 
 use anyhow::{Result, anyhow, ensure};
-use storage_engine_rs::storage::{
+use ceiba::storage::{
     pager::{
         disk::{Pager, PagerOptions},
         error::PagerError,

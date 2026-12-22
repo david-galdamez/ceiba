@@ -25,16 +25,16 @@ mod shape;
 
 use anyhow::{Context, ensure};
 use build::{bulk_load, write_internal, write_internal_at, write_leaf};
+use ceiba::storage::btree::error::{BTreeError, NodeError, Violation};
+use ceiba::storage::btree::leaf::{LeafNode, LeafNodeMut};
+use ceiba::storage::btree::node::ValueRef;
+use ceiba::storage::btree::overflow::{OverflowPage, OverflowPageMut};
+use ceiba::storage::btree::{BTree, verify_file, verify_tree};
+use ceiba::storage::pager::disk::Pager;
+use ceiba::storage::pager::page::PageType;
+use ceiba::storage::pager::types::PageId;
 use db::{new_pager, temp_db};
 use shape::{blank, height, numbered_entries};
-use storage_engine_rs::storage::btree::error::{BTreeError, NodeError, Violation};
-use storage_engine_rs::storage::btree::leaf::{LeafNode, LeafNodeMut};
-use storage_engine_rs::storage::btree::node::ValueRef;
-use storage_engine_rs::storage::btree::overflow::{OverflowPage, OverflowPageMut};
-use storage_engine_rs::storage::btree::{BTree, verify_file, verify_tree};
-use storage_engine_rs::storage::pager::disk::Pager;
-use storage_engine_rs::storage::pager::page::PageType;
-use storage_engine_rs::storage::pager::types::PageId;
 
 /// Asserts that `result` is an `Invariant` error and returns its violation.
 fn violation<T>(result: Result<T, BTreeError>) -> anyhow::Result<Violation> {

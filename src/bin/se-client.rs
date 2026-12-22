@@ -26,13 +26,13 @@ use std::borrow::Cow;
 use std::io::{BufRead, Write};
 
 use anyhow::Context;
+use ceiba::cli::{self, CliError, ParsedCommand};
+use ceiba::client::{Client, ClientConfig, ClientError};
+use ceiba::document::json::{self, JsonMode};
+use ceiba::document::{DocumentBuilder, DocumentError, DocumentRef, Uuid, Value};
+use ceiba::protocol::{ErrorCode, FindRequest, TxnState};
+use ceiba::query::{self, QueryError};
 use clap::Parser;
-use storage_engine_rs::cli::{self, CliError, ParsedCommand};
-use storage_engine_rs::client::{Client, ClientConfig, ClientError};
-use storage_engine_rs::document::json::{self, JsonMode};
-use storage_engine_rs::document::{DocumentBuilder, DocumentError, DocumentRef, Uuid, Value};
-use storage_engine_rs::protocol::{ErrorCode, FindRequest, TxnState};
-use storage_engine_rs::query::{self, QueryError};
 
 /// Command line of the client.
 #[derive(Debug, Parser)]

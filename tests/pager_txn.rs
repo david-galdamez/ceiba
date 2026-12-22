@@ -8,8 +8,7 @@ mod db;
 use std::{fs, path::Path};
 
 use anyhow::{Result, ensure};
-use db::{new_pager, temp_db};
-use storage_engine_rs::storage::{
+use ceiba::storage::{
     btree::BTree,
     pager::{disk::Pager, error::PagerError},
     wal::{
@@ -17,6 +16,7 @@ use storage_engine_rs::storage::{
         log::wal_path,
     },
 };
+use db::{new_pager, temp_db};
 
 /// Number of valid records in the WAL file of the database at `db`.
 fn wal_records(db: &Path) -> Result<usize> {

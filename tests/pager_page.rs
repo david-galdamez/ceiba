@@ -19,13 +19,13 @@
 //! `zlib.crc32`.
 
 use anyhow::{Context, ensure};
-use proptest::prelude::*;
-use storage_engine_rs::storage::pager::crc32::crc32;
-use storage_engine_rs::storage::pager::error::PageError;
-use storage_engine_rs::storage::pager::page::{
+use ceiba::storage::pager::crc32::crc32;
+use ceiba::storage::pager::error::PageError;
+use ceiba::storage::pager::page::{
     COMMON_HEADER_SIZE, PageType, compute_checksum, expect_page_type, page_lsn, page_type,
     set_page_lsn, set_page_type, stamp_checksum, verify_checksum,
 };
+use proptest::prelude::*;
 
 /// Page sizes allowed by ADR 0001 that the tests cover: smallest, default, largest.
 const SIZES: [usize; 3] = [512, 4096, 65536];

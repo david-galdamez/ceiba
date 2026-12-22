@@ -6,14 +6,14 @@ mod db;
 use std::fs;
 
 use anyhow::{Result, ensure};
-use db::{new_pager, page_size, temp_db};
-use storage_engine_rs::storage::{
+use ceiba::storage::{
     pager::{
         disk::{Pager, PagerOptions},
         error::PagerError,
     },
     wal::log::wal_path,
 };
+use db::{new_pager, page_size, temp_db};
 
 #[test]
 fn second_open_is_locked_until_the_first_is_dropped() -> Result<()> {

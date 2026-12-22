@@ -4,12 +4,12 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail, ensure};
+use ceiba::document::json::write_value;
+use ceiba::document::order::identical;
+use ceiba::document::{DocumentBuilder, DocumentError, DocumentRef, Uuid, Value};
+use ceiba::query::update::{Applied, Update};
+use ceiba::query::{QueryError, parse_json};
 use proptest::prelude::*;
-use storage_engine_rs::document::json::write_value;
-use storage_engine_rs::document::order::identical;
-use storage_engine_rs::document::{DocumentBuilder, DocumentError, DocumentRef, Uuid, Value};
-use storage_engine_rs::query::update::{Applied, Update};
-use storage_engine_rs::query::{QueryError, parse_json};
 
 const ID: &str = r#"{"$uuid":"018f0000-0000-7000-8000-000000000001"}"#;
 
@@ -369,7 +369,7 @@ fn too_large_and_too_deep() -> Result<()> {
 
     // A document nested to MAX_DEPTH: creating one more level overflows it.
     let mut json = String::from(r#"{"a":"#);
-    let depth = storage_engine_rs::document::MAX_DEPTH - 1;
+    let depth = ceiba::document::MAX_DEPTH - 1;
     json.push_str(&r#"{"a":"#.repeat(depth - 1));
     json.push('1');
     json.push_str(&"}".repeat(depth));

@@ -23,17 +23,17 @@ use std::ops::Bound;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use ceiba::catalog::{CatalogError, Database};
+use ceiba::document::{DocumentBuilder, DocumentRef, Uuid, json};
+use ceiba::query::exec::{delete_many, update_many};
+use ceiba::query::filter::Filter;
+use ceiba::query::parse_json;
+use ceiba::query::update::Update;
+use ceiba::storage::engine::{Direction, EngineCursor};
+use ceiba::storage::pager::error::PagerError;
+use ceiba::storage::wal::format::LogReader;
+use ceiba::storage::wal::log::wal_path;
 use db::{new_pager, temp_db};
-use storage_engine_rs::catalog::{CatalogError, Database};
-use storage_engine_rs::document::{DocumentBuilder, DocumentRef, Uuid, json};
-use storage_engine_rs::query::exec::{delete_many, update_many};
-use storage_engine_rs::query::filter::Filter;
-use storage_engine_rs::query::parse_json;
-use storage_engine_rs::query::update::Update;
-use storage_engine_rs::storage::engine::{Direction, EngineCursor};
-use storage_engine_rs::storage::pager::error::PagerError;
-use storage_engine_rs::storage::wal::format::LogReader;
-use storage_engine_rs::storage::wal::log::wal_path;
 
 /// Create `a`, `b`, `u`, create the unique index, 5 seed inserts into `u`,
 /// the committed transaction, and the committed DDL transaction.

@@ -14,15 +14,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
-use storage_engine_rs::catalog::Database;
-use storage_engine_rs::client::{Client, ClientConfig, ClientError};
-use storage_engine_rs::document::json::{JsonMode, parse_into_mode};
-use storage_engine_rs::document::{DocumentBuilder, DocumentRef, Uuid, Value};
-use storage_engine_rs::protocol::{ErrorCode, FindRequest, Request, Response, opcode};
-use storage_engine_rs::query::{parse_json, parse_pipeline};
-use storage_engine_rs::server::{FaultHook, Server, ServerConfig, ServerHandle, ShutdownReport};
-use storage_engine_rs::storage::btree::BTree;
-use storage_engine_rs::storage::pager::disk::PagerOptions;
+use ceiba::catalog::Database;
+use ceiba::client::{Client, ClientConfig, ClientError};
+use ceiba::document::json::{JsonMode, parse_into_mode};
+use ceiba::document::{DocumentBuilder, DocumentRef, Uuid, Value};
+use ceiba::protocol::{ErrorCode, FindRequest, Request, Response, opcode};
+use ceiba::query::{parse_json, parse_pipeline};
+use ceiba::server::{FaultHook, Server, ServerConfig, ServerHandle, ShutdownReport};
+use ceiba::storage::btree::BTree;
+use ceiba::storage::pager::disk::PagerOptions;
 use tempfile::TempDir;
 use wire::Wire;
 

@@ -4,11 +4,11 @@
 use std::ops::ControlFlow;
 
 use anyhow::{Result, ensure};
+use ceiba::document::json::write_value;
+use ceiba::document::{DocumentBuilder, DocumentRef, Value};
+use ceiba::query::path::{FieldPath, visit_path};
+use ceiba::query::{MAX_PATH_SEGMENTS, parse_json};
 use proptest::prelude::*;
-use storage_engine_rs::document::json::write_value;
-use storage_engine_rs::document::{DocumentBuilder, DocumentRef, Value};
-use storage_engine_rs::query::path::{FieldPath, visit_path};
-use storage_engine_rs::query::{MAX_PATH_SEGMENTS, parse_json};
 
 #[path = "support/doc_model.rs"]
 mod doc_model;

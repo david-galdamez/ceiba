@@ -6,7 +6,7 @@
 //! `mod common;` must use every item, or `dead_code` fires.
 
 use anyhow::{Context, ensure};
-use storage_engine_rs::storage::pager::slotted::{SlottedPage, SlottedPageMut};
+use ceiba::storage::pager::slotted::{SlottedPage, SlottedPageMut};
 
 // Offsets of the slotted page header (ADR 0003).
 const OFF_CELL_COUNT: usize = 16;

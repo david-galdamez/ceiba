@@ -4,12 +4,12 @@
 use std::fmt::Write as _;
 
 use anyhow::{Context, bail, ensure};
-use proptest::prelude::*;
-use serde_json::error::Category;
-use storage_engine_rs::document::json::{self, JsonMode};
-use storage_engine_rs::document::{
+use ceiba::document::json::{self, JsonMode};
+use ceiba::document::{
     DocumentBuilder, DocumentError, DocumentRef, MAX_DEPTH, MAX_DOCUMENT_SIZE, Uuid, Value,
 };
+use proptest::prelude::*;
+use serde_json::error::Category;
 
 #[path = "support/doc_model.rs"]
 mod doc_model;

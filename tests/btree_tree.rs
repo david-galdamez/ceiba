@@ -20,12 +20,12 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail, ensure};
-use storage_engine_rs::storage::btree::BTree;
-use storage_engine_rs::storage::btree::error::BTreeError;
-use storage_engine_rs::storage::btree::internal::InternalNodeMut;
-use storage_engine_rs::storage::pager::disk::{Pager, PagerOptions};
-use storage_engine_rs::storage::pager::slotted::SlottedPageMut;
-use storage_engine_rs::storage::pager::types::{PageId, PageSize};
+use ceiba::storage::btree::BTree;
+use ceiba::storage::btree::error::BTreeError;
+use ceiba::storage::btree::internal::InternalNodeMut;
+use ceiba::storage::pager::disk::{Pager, PagerOptions};
+use ceiba::storage::pager::slotted::SlottedPageMut;
+use ceiba::storage::pager::types::{PageId, PageSize};
 use tempfile::TempDir;
 
 const PAGE_SIZE: usize = 512;

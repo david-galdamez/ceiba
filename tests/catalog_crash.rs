@@ -18,11 +18,11 @@ mod db;
 use std::fs;
 
 use anyhow::{Context, Result, ensure};
+use ceiba::catalog::Database;
+use ceiba::document::{DocumentBuilder, Uuid};
+use ceiba::storage::wal::format::LogReader;
+use ceiba::storage::wal::log::wal_path;
 use db::{new_pager, temp_db};
-use storage_engine_rs::catalog::Database;
-use storage_engine_rs::document::{DocumentBuilder, Uuid};
-use storage_engine_rs::storage::wal::format::LogReader;
-use storage_engine_rs::storage::wal::log::wal_path;
 
 const MODEL: &str = "people";
 const OPERATIONS: usize = 4;
