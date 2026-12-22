@@ -3,7 +3,8 @@
 //! does not block another connection's commit and keeps reading its own
 //! snapshot, an idle read does not wait for another connection's open
 //! transaction, `Verify` runs beside a writer, and a stop with a stream in
-//! flight still ends with the final checkpoint. Ordering comes from
+//! flight still ends with the final checkpoint. Step 10 adds the snapshot
+//! age: a stalled stream or a slow read gets `SnapshotTooOld`. Ordering comes from
 //! conditions, never from sleeps (polling a condition is allowed).
 
 #[path = "support/wire.rs"]
@@ -15,12 +16,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, ensure};
 use storage_engine_rs::catalog::Database;
-use storage_engine_rs::client::{Client, ClientConfig};
+use storage_engine_rs::client::{Client, ClientConfig, ClientError};
 use storage_engine_rs::document::json::{JsonMode, parse_into_mode};
 use storage_engine_rs::document::{DocumentBuilder, DocumentRef, Uuid, Value};
-use storage_engine_rs::protocol::{ErrorCode, FindRequest, Request, Response, opcode};
+use storage_engine_rs::protocol::{ErrorCode, FindRequest, Request, Response, TxnState, opcode};
 use storage_engine_rs::query::parse_json;
-use storage_engine_rs::server::{Server, ServerConfig, ServerHandle, ShutdownReport};
+use storage_engine_rs::server::{FaultHook, Server, ServerConfig, ServerHandle, ShutdownReport};
 use storage_engine_rs::storage::pager::disk::PagerOptions;
 use tempfile::TempDir;
 use wire::Wire;
@@ -333,4 +334,111 @@ fn a_malformed_read_is_rejected_before_it_takes_a_snapshot() -> anyhow::Result<(
     let reply = w.recv()?;
     ensure!(reply.response()?.error_code() == Some(ErrorCode::MalformedFrame));
     w.expect_closed()
+}
+
+// Step 10: snapshot age (ADR 0019).
+
+/// Reads the rest of a stream up to its `Error` frame, and returns the code,
+/// the retryable flag and the `txn_state` of that frame.
+fn drain_to_error(w: &mut Wire) -> anyhow::Result<(Option<ErrorCode>, bool, TxnState)> {
+    loop {
+        match w.recv()?.response()? {
+            Response::Batch { .. } => {}
+            r @ Response::Error {
+                retryable,
+                txn_state,
+                ..
+            } => return Ok((r.error_code(), retryable, txn_state)),
+            other => anyhow::bail!("the stream ended without an error: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_stream_paused_past_the_snapshot_age_gets_snapshot_too_old() -> anyhow::Result<()> {
+    let age = Duration::from_secs(1);
+    let server = TestServer::start(|c| c.max_snapshot_age = age)?;
+    big_model(&server)?;
+    let filter = json_doc("{}")?;
+    let mut a = server.wire()?;
+    a.send(
+        1,
+        &Request::Find(find_every_document(&DocumentRef::parse(&filter)?)),
+    )?;
+    ensure!(matches!(a.recv()?.response()?, Response::Batch { .. }));
+
+    // A commit after the snapshot, so a checkpoint has pages to wait for: the
+    // stalled stream pins its snapshot and the checkpoint is refused.
+    let mut b = server.client()?;
+    insert(&mut b, 500, 8)?;
+    ensure!(b.checkpoint().is_err(), "the snapshot should block it");
+
+    // The client stays away longer than the age; the stream then finds the
+    // limit at its next batch boundary.
+    std::thread::sleep(age + Duration::from_millis(500));
+    let (code, retryable, state) = drain_to_error(&mut a)?;
+    ensure!(code == Some(ErrorCode::SnapshotTooOld), "{code:?}");
+    ensure!(retryable && state == TxnState::None);
+
+    // The snapshot is gone: the checkpoint works, and a new request on the
+    // same connection takes a fresh snapshot and succeeds.
+    b.checkpoint()?;
+    a.send(
+        2,
+        &Request::FindById {
+            model: "m",
+            id: id(500),
+        },
+    )?;
+    ensure!(matches!(a.recv()?.response()?, Response::Found(Some(_))));
+    Ok(())
+}
+
+#[test]
+fn a_point_read_older_than_the_age_gets_snapshot_too_old() -> anyhow::Result<()> {
+    // A zero age is over before any read can finish.
+    let server = TestServer::start(|c| c.max_snapshot_age = Duration::ZERO)?;
+    let mut c = server.client()?;
+    c.create_model("m", None)?;
+    let err = c.count("m", None).err().context("it should fail")?;
+    ensure!(
+        matches!(
+            err,
+            ClientError::Server {
+                error_code: Some(ErrorCode::SnapshotTooOld),
+                retryable: true,
+                txn_state: TxnState::None,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    // The client is still usable: the next read is a new request (and, with
+    // this age, fails the same way).
+    ensure!(c.ping().is_ok());
+    Ok(())
+}
+
+#[test]
+fn the_default_age_lets_the_same_read_succeed() -> anyhow::Result<()> {
+    let server = TestServer::start(|_| {})?;
+    let mut c = server.client()?;
+    c.create_model("m", None)?;
+    ensure!(c.count("m", None)? == 0);
+    Ok(())
+}
+
+#[test]
+fn a_read_whose_hook_outlives_the_age_still_works_with_a_fresh_snapshot() -> anyhow::Result<()> {
+    // The hook runs before the snapshot is taken, so its delay is not part of
+    // the snapshot's age: the read succeeds.
+    let age = Duration::from_millis(100);
+    let server = TestServer::start(|c| {
+        c.max_snapshot_age = age;
+        c.fault = Some(FaultHook::on_read(move |_| std::thread::sleep(age * 2)));
+    })?;
+    let mut c = server.client()?;
+    c.create_model("m", None)?;
+    ensure!(c.count("m", None)? == 0);
+    Ok(())
 }

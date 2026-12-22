@@ -93,13 +93,20 @@ pub struct ServerConfig {
     /// announced in `HelloOk`. A batch always holds at least one document, and
     /// a value of 0 is treated as 1.
     pub batch_target: u32,
+    /// Longest a snapshot taken for a read may live, counted from the moment
+    /// it was taken. A point read that finishes after it, or a stream that is
+    /// about to send a batch after it, gets the retryable `SnapshotTooOld`
+    /// and the snapshot is dropped, so a stalled client cannot hold back a
+    /// checkpoint for long (ADR 0019). Only the server enforces it: the
+    /// library has no limit.
+    pub max_snapshot_age: Duration,
     /// Test-only fault injection; see [`FaultHook`].
     pub fault: Option<FaultHook>,
 }
 
 impl ServerConfig {
     /// The defaults of ADR 0017: 128 connections, handshake 10 s, frame body
-    /// 30 s, write 30 s, lock wait 5 s, idle transaction 30 s, shutdown 10 s, batches of 1 MiB.
+    /// 30 s, write 30 s, lock wait 5 s, idle transaction 30 s, shutdown 10 s, batches of 1 MiB, snapshot age 60 s.
     #[must_use]
     pub const fn new(listen: SocketAddr) -> Self {
         Self {
@@ -112,6 +119,7 @@ impl ServerConfig {
             idle_txn_timeout: Duration::from_secs(30),
             shutdown_deadline: Duration::from_secs(10),
             batch_target: 1024 * 1024,
+            max_snapshot_age: Duration::from_secs(60),
             fault: None,
         }
     }

@@ -14,6 +14,7 @@
 //! request takes.
 
 use std::fmt::{self, Display, Write as _};
+use std::time::{Duration, Instant};
 
 use crate::catalog::{CatalogError, Database, ReadSource};
 use crate::document::{DocumentBuilder, DocumentError, DocumentRef};
@@ -126,6 +127,9 @@ pub(super) enum ExecError {
     /// generates it, ADR 0018).
     #[error("the document must have a uuid _id")]
     MissingId,
+    /// The snapshot of a read outlived `max_snapshot_age` (ADR 0019).
+    #[error("the snapshot of this read outlived the maximum snapshot age")]
+    SnapshotTooOld,
 }
 
 impl ExecError {
@@ -137,6 +141,7 @@ impl ExecError {
             Self::Document(e) => classify_document(e),
             Self::Protocol(_) => ErrorCode::Internal,
             Self::MissingId => ErrorCode::MissingId,
+            Self::SnapshotTooOld => ErrorCode::SnapshotTooOld,
         }
     }
 }
@@ -214,19 +219,22 @@ pub(super) fn execute(
 
 /// [`execute`] for a read on a fresh snapshot of `reader`, which takes no
 /// lock (ADR 0019). The snapshot is taken here and dropped when this returns.
-/// There is no transaction on this path, so an error reply reports
-/// `TxnState::None`. A poisoned pager gives `Outcome::Fatal`, like the writer.
+/// A read that finishes at least `max_age` after its snapshot was taken is
+/// answered `SnapshotTooOld` instead of its result. There is no transaction on
+/// this path, so an error reply reports `TxnState::None`. A poisoned pager gives
+/// `Outcome::Fatal`, like the writer.
 ///
 /// # Errors
 /// A [`ProtocolError`] only if the frame itself cannot be written.
 pub(super) fn execute_read(
     reader: &ReadHandle,
+    max_age: Duration,
     request_id: u32,
     request: &Request<'_>,
     out: &mut Vec<u8>,
 ) -> Result<Outcome, ProtocolError> {
     begin_frame(out);
-    let result = run_read(reader, request, out);
+    let result = run_read(reader, max_age, request, out);
     settle(out, request_id, result, |_| TxnState::None)
 }
 
@@ -237,13 +245,14 @@ pub(super) fn execute_read(
 /// framed.
 pub(super) fn execute_read_frame(
     reader: &ReadHandle,
+    max_age: Duration,
     opcode: u8,
     request_id: u32,
     body: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<Outcome, ProtocolError> {
     let request = Request::decode(opcode, body)?;
-    execute_read(reader, request_id, &request, out)
+    execute_read(reader, max_age, request_id, &request, out)
 }
 
 /// Seals the reply of `result` in `out`, or replaces it with an error frame
@@ -514,6 +523,7 @@ fn run_query(
 /// to no snapshot.
 fn run_read(
     reader: &ReadHandle,
+    max_age: Duration,
     request: &Request<'_>,
     out: &mut Vec<u8>,
 ) -> Result<u8, ExecError> {
@@ -521,10 +531,17 @@ fn run_read(
         return write_pool_stats(out, reader.pool_stats()?);
     }
     let snapshot = reader.snapshot()?;
-    match request {
+    let taken = Instant::now();
+    let result = match request {
         Request::Verify => write_verify(out, &snapshot),
         _ => run_query(&snapshot, request, out),
+    };
+    // The snapshot is released first, whatever the verdict.
+    drop(snapshot);
+    if taken.elapsed() >= max_age {
+        return Err(ExecError::SnapshotTooOld);
     }
+    result
 }
 
 fn write_pool_stats(

@@ -247,8 +247,9 @@ impl Session {
     ) -> Result<Outcome, StatementError> {
         let (opcode, request_id) = (header.opcode, header.request_id);
         let (result, body, out) = if self.reads_on_snapshot(opcode) {
+            let max_age = self.config.max_snapshot_age;
             let task = self.spawn_read(opcode, read_buf, write_buf, move |reader, body, out| {
-                execute_read_frame(reader, opcode, request_id, body, out)
+                execute_read_frame(reader, max_age, opcode, request_id, body, out)
             })?;
             self.join(task).await?
         } else {
@@ -280,6 +281,7 @@ impl Session {
     ) -> Result<StreamTask, StatementError> {
         let (opcode, request_id) = (header.opcode, header.request_id);
         let target = self.config.batch_target;
+        let max_age = self.config.max_snapshot_age;
         // A stream builds its frames in buffers of its own, so the reply
         // buffer is not used.
         let task = if self.reads_on_snapshot(opcode) {
@@ -288,7 +290,7 @@ impl Session {
             // receiver, whichever comes first.
             self.spawn_read(opcode, read_buf, &mut Vec::new(), move |reader, body, _| {
                 let mut emitter = Emitter::new(frames, spare, request_id, target);
-                execute_snapshot_stream(reader, opcode, body, &mut emitter)
+                execute_snapshot_stream(reader, max_age, opcode, body, &mut emitter)
             })?
         } else {
             self.spawn(opcode, read_buf, &mut Vec::new(), move |db, body, _| {

@@ -24,6 +24,7 @@
 use std::fmt::Display;
 use std::ops::ControlFlow;
 use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::Sender;
 
@@ -76,6 +77,12 @@ pub(super) struct Emitter {
     closed: bool,
     /// A frame could not be built; reported as `Internal` at the end.
     fault: Option<ProtocolError>,
+    /// When the snapshot of the stream is too old to send another batch
+    /// (`None`: no limit, as for a stream under the database lock).
+    deadline: Option<Instant>,
+    /// A batch was about to be sent after the deadline: the scan stops, no
+    /// more batches go out and the stream ends with `SnapshotTooOld`.
+    expired: bool,
 }
 
 impl Emitter {
@@ -102,13 +109,24 @@ impl Emitter {
             total: 0,
             closed: false,
             fault: None,
+            deadline: None,
+            expired: false,
         }
+    }
+
+    /// Limits the stream to `max_age` from now: the snapshot was taken just
+    /// before. A batch that would be sent at or after that time is dropped
+    /// and the stream ends with `SnapshotTooOld`. The check runs at each
+    /// batch boundary, so a client that stalls the channel finds the error
+    /// when it reads on.
+    pub(super) fn expire_after(&mut self, max_age: Duration) {
+        self.deadline = Instant::now().checked_add(max_age);
     }
 
     /// Adds one document to the stream. `Break` means the stream is over (the
     /// receiver is gone or a frame could not be built): stop the scan.
     pub(super) fn push(&mut self, doc: &[u8]) -> ControlFlow<()> {
-        if self.closed || self.fault.is_some() {
+        if self.closed || self.expired || self.fault.is_some() {
             return ControlFlow::Break(());
         }
         let Ok(len) = u32::try_from(doc.len()) else {
@@ -127,7 +145,7 @@ impl Emitter {
         self.current.extend_from_slice(doc);
         self.count = self.count.saturating_add(1);
         self.total = self.total.saturating_add(1);
-        if self.closed {
+        if self.closed || self.expired {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -155,6 +173,12 @@ impl Emitter {
             .fault
             .take()
             .map_or(result, |fault| Err(ExecError::Protocol(fault)));
+        // An expired stream reports it even if the scan reached its end.
+        let result = if self.expired && result.is_ok() {
+            Err(ExecError::SnapshotTooOld)
+        } else {
+            result
+        };
         match result {
             Ok(Ending::Sent) => Ok(Outcome::Replied),
             Ok(Ending::Done) => {
@@ -215,6 +239,10 @@ impl Emitter {
 
     /// Writes the count and the header of a batch frame and sends it.
     fn send_batch(&mut self, mut buf: Vec<u8>, count: u32, more: bool) {
+        if self.expired || self.deadline.is_some_and(|at| Instant::now() >= at) {
+            self.expired = true;
+            return;
+        }
         let sealed = buf
             .get_mut(HEADER_LEN..HEADER_LEN.saturating_add(COUNT_LEN))
             .map(|slot| slot.copy_from_slice(&count.to_le_bytes()))
@@ -273,19 +301,27 @@ pub(super) fn execute_stream(
 /// stream runs. There is no transaction here, so errors report
 /// `TxnState::None`.
 ///
+/// The snapshot may live `max_age` (see [`Emitter::expire_after`]). The scan
+/// runs, then the snapshot is dropped, and only then is the last frame (the
+/// final batch and `Done`, or the `Error`) sent, so a client that stalls on a
+/// full channel cannot pin the snapshot with it.
+///
 /// # Errors
 /// A [`ProtocolError`] if the body does not decode or a frame cannot be built.
 pub(super) fn execute_snapshot_stream(
     reader: &ReadHandle,
+    max_age: Duration,
     opcode: u8,
     body: &[u8],
     emitter: &mut Emitter,
 ) -> Result<Outcome, ProtocolError> {
     match reader.snapshot() {
         Ok(snapshot) => {
-            let result = execute_stream(&snapshot, opcode, body, emitter, |_| TxnState::None);
+            emitter.expire_after(max_age);
+            let request = Request::decode(opcode, body)?;
+            let result = run(&snapshot, &request, emitter);
             drop(snapshot);
-            result
+            emitter.finish(result, TxnState::None)
         }
         Err(e) => emitter.finish(Err(ExecError::Pager(e)), TxnState::None),
     }

@@ -184,6 +184,8 @@ error_codes! {
     LockTimeout = 405,
     /// 406: the transaction was rolled back after an idle timeout.
     TransactionTimedOut = 406,
+    /// 407: a read outlived the server's maximum snapshot age.
+    SnapshotTooOld = 407,
     /// 501: an I/O error.
     Io = 501,
     /// 502: the database file is corrupt.
@@ -197,11 +199,11 @@ error_codes! {
 }
 
 impl ErrorCode {
-    /// Whether the client may retry the same request. Only `LockTimeout` in
-    /// version 1.
+    /// Whether the client may retry the same request: `LockTimeout` and
+    /// `SnapshotTooOld` (a new request takes a fresh snapshot).
     #[must_use]
     pub const fn retryable(self) -> bool {
-        matches!(self, Self::LockTimeout)
+        matches!(self, Self::LockTimeout | Self::SnapshotTooOld)
     }
 }
 
@@ -421,6 +423,7 @@ mod tests {
         (ErrorCode::OperationInProgress, 404),
         (ErrorCode::LockTimeout, 405),
         (ErrorCode::TransactionTimedOut, 406),
+        (ErrorCode::SnapshotTooOld, 407),
         (ErrorCode::Io, 501),
         (ErrorCode::Corrupt, 502),
         (ErrorCode::Poisoned, 503),
@@ -456,9 +459,10 @@ mod tests {
     }
 
     #[test]
-    fn only_lock_timeout_is_retryable() -> anyhow::Result<()> {
+    fn only_lock_timeout_and_snapshot_too_old_are_retryable() -> anyhow::Result<()> {
         for &c in ErrorCode::ALL {
-            ensure!(c.retryable() == (c == ErrorCode::LockTimeout), "{c:?}");
+            let expected = matches!(c, ErrorCode::LockTimeout | ErrorCode::SnapshotTooOld);
+            ensure!(c.retryable() == expected, "{c:?}");
         }
         Ok(())
     }
