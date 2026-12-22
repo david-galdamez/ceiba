@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 #[derive(Parser, Debug)]
 #[command(
     no_binary_name = true,
-    name = "storage-engine",
+    name = "ceiba",
     about,
     long_about = None,
     disable_version_flag = true

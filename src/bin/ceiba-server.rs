@@ -1,4 +1,4 @@
-//! `se-server`: serves one database file over TCP (ADR 0017, ADR 0018).
+//! `ceiba-server`: serves one database file over TCP (ADR 0017, ADR 0018).
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ use tracing_subscriber::EnvFilter;
 
 /// Command line of the server.
 #[derive(Debug, Parser)]
-#[command(name = "se-server", version, about)]
+#[command(name = "ceiba-server", version, about)]
 struct Args {
     /// Database file; created when it does not exist.
     #[arg(long, default_value = "se.db")]

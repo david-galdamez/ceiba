@@ -374,7 +374,7 @@ fn response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<b
         ParsedCommand::BeginRead => {
             // The REPL has no snapshot commands (ADR 0019): it is the client's.
             return Err(ReplError::Input(String::from(
-                "begin-read is only available in se-client",
+                "begin-read is only available in ceiba-client",
             )));
         }
         ParsedCommand::Commit => transaction(db, Database::commit, out)?,
