@@ -3,7 +3,6 @@
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions, TryLockError},
-    os::unix::fs::FileExt,
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
@@ -12,6 +11,7 @@ use std::{
 };
 
 use crate::storage::{
+    file_io::{read_exact_at, write_all_at},
     pager::{
         error::PagerError,
         file_header::FileHeader,
@@ -153,9 +153,7 @@ impl Shared {
     /// Reads `buf.len()` bytes of the WAL at `offset` through the duplicated
     /// descriptor.
     fn read_wal(&self, buf: &mut [u8], offset: u64) -> Result<(), PagerError> {
-        self.wal_file
-            .read_exact_at(buf, offset)
-            .map_err(|e| PagerError::Wal(WalError::Io(e)))
+        read_exact_at(&self.wal_file, buf, offset).map_err(|e| PagerError::Wal(WalError::Io(e)))
     }
 
     /// Reads the committed image of `page_id` that is not in the pool, into
@@ -190,9 +188,7 @@ impl Shared {
             found
         };
         if from_wal.is_none()
-            && let Err(e) = self
-                .file
-                .read_exact_at(buffer, page_id.offset(self.page_size))
+            && let Err(e) = read_exact_at(&self.file, buffer, page_id.offset(self.page_size))
         {
             // A page allocated by a commit that no checkpoint has copied yet
             // lies past the end of the file: it reads as the zero page it
@@ -416,7 +412,7 @@ impl Pager {
         let mut scratch = vec![0u8; pager_option.page_size.as_usize()].into_boxed_slice();
         file_header.encode(&mut scratch)?;
         stamp_checksum(&mut scratch)?;
-        file.write_all_at(&scratch, 0)?;
+        write_all_at(&file, &scratch, 0)?;
         file.sync_all()?;
 
         let wal = Wal::create(&wal_file, pager_option.page_size, sync_mode)?;
@@ -482,7 +478,7 @@ impl Pager {
 
         let mut buffer = [0u8; 512];
         // We read the first page to get the FileHeader so we use the 0 offset
-        file.read_exact_at(&mut buffer, 0)?;
+        read_exact_at(&file, &mut buffer, 0)?;
 
         let file_header = FileHeader::decode(&buffer).map_err(|e| PagerError::Corrupted {
             page: PageId::new(0),
@@ -516,7 +512,7 @@ impl Pager {
             op: None,
             wal_buf: Vec::new(),
         };
-        pager.shared.file.read_exact_at(&mut pager.scratch, 0)?;
+        read_exact_at(&pager.shared.file, &mut pager.scratch, 0)?;
 
         verify_checksum(&pager.scratch).map_err(|e| PagerError::Corrupted {
             page: PageId::new(0),
@@ -964,9 +960,7 @@ impl Pager {
         for (id, entry) in index.latest_entries() {
             self.wal.read_at(&mut self.scratch, entry.offset)?;
             verify(id, &self.scratch)?;
-            self.shared
-                .file
-                .write_all_at(&self.scratch, id.offset(page_size))?;
+            write_all_at(&self.shared.file, &self.scratch, id.offset(page_size))?;
             written = written.saturating_add(1);
         }
         drop(index);
@@ -1471,7 +1465,7 @@ fn open_or_create_wal(file: &File, path: &Path, sync: SyncMode) -> Result<Wal, P
                 return Err(PagerError::FileTooSmall { len });
             }
             let mut prefix = [0u8; 512];
-            file.read_exact_at(&mut prefix, 0)?;
+            read_exact_at(file, &mut prefix, 0)?;
             let header = FileHeader::decode(&prefix).map_err(|source| PagerError::Corrupted {
                 page: PageId::new(0),
                 source,
