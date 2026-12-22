@@ -87,7 +87,7 @@ fn page_with_counts(page_count: u32, head: u32, count: u32) -> anyhow::Result<Ve
 
 #[test]
 fn constants_match_adr() {
-    assert_eq!(&MAGIC, b"STENGDB\0");
+    assert_eq!(&MAGIC, b"CEIBADB\0");
     assert_eq!(FORMAT_VERSION, 2);
     assert_eq!(FILE_HEADER_END, 48);
 }
@@ -123,7 +123,7 @@ fn encode_writes_every_field_at_its_offset() -> anyhow::Result<()> {
     expect(OFF_PAGE_TYPE, &[1])?; // FileHeader
     expect(5, &[0, 0, 0])?; // reserved
     expect(8, &[0; 8])?; // LSN
-    expect(OFF_MAGIC, b"STENGDB\0")?;
+    expect(OFF_MAGIC, b"CEIBADB\0")?;
     expect(OFF_VERSION, &[0x02, 0x00])?;
     expect(OFF_RESERVED, &[0x00, 0x00])?;
     expect(OFF_PAGE_SIZE, &[0x00, 0x10, 0x00, 0x00])?; // 4096
@@ -284,8 +284,8 @@ fn decode_ignores_checksum_lsn_and_reserved_bytes() -> anyhow::Result<()> {
 fn bad_magic_reports_bytes_found() -> anyhow::Result<()> {
     let cases: [[u8; 8]; 4] = [
         [0; 8],        // zero-filled file
-        *b"STENGDBX",  // last byte differs
-        *b"stengdb\0", // wrong case
+        *b"CEIBADBX",  // last byte differs
+        *b"ceibadb\0", // wrong case
         *b"SQLite f",  // another database's file
     ];
     for found in cases {

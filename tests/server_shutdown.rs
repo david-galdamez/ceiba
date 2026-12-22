@@ -242,7 +242,7 @@ fn a_connection_that_never_says_hello_is_aborted_at_the_deadline() -> anyhow::Re
     // second connection gets `TooManyConnections`, which proves `stuck` was
     // accepted before the stop.
     let mut stuck = Wire::connect(server.addr()?)?;
-    stuck.send_raw(&[b'S', b'T', b'N', b'P', 0, 0])?;
+    stuck.send_raw(&[b'C', b'E', b'I', b'B', 0, 0])?;
     let mut second = Wire::connect(server.addr()?)?;
     ensure!(second.recv()?.response()?.error_code() == Some(ErrorCode::TooManyConnections));
 

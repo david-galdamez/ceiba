@@ -453,3 +453,5 @@ a. **Binaries.** The server binary is `ceiba-server` and the client binary is
    `ceiba-client`. The text above keeps the names it was written with
    (`se-server`, `se-client`) and is not edited.
 b. **Default file.** `ceiba-server --db` defaults to `ceiba.db`.
+c. **Protocol magic.** The `Hello` magic is `CEIB`. Section 8 calls `STNP` a
+   placeholder; it was replaced when the project got its name.

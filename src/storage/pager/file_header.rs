@@ -5,7 +5,7 @@
 //!
 //! | Offset | Size | Field                                                       |
 //! |--------|------|-------------------------------------------------------------|
-//! | 16     | 8    | magic: `STENGDB\0`                                          |
+//! | 16     | 8    | magic: `CEIBADB\0`                                          |
 //! | 24     | 2    | `format_version`: u16                                       |
 //! | 26     | 2    | reserved                                                    |
 //! | 28     | 4    | `page_size`: u32                                            |
@@ -22,8 +22,8 @@ use crate::storage::pager::{
     types::{PageId, PageSize},
 };
 
-/// Identifies a database file of this engine: ASCII `STENGDB` and a zero byte.
-pub const MAGIC: [u8; 8] = *b"STENGDB\0";
+/// Identifies a database file of this engine: ASCII `CEIBADB` and a zero byte.
+pub const MAGIC: [u8; 8] = *b"CEIBADB\0";
 /// On-disk format version written by this build. Any layout change bumps it.
 pub const FORMAT_VERSION: u16 = 2;
 /// First byte after the file header fields. `decode` needs at least this many bytes.

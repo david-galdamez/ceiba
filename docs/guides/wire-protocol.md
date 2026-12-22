@@ -30,7 +30,7 @@ of meaning of an existing code bumps the version (see [Versioning](#versioning))
    - `HelloOk` (`0x81`): the connection is ready. Keep the `version`,
      `max_frame_body` and `batch_target` it announces.
    - `Error` (`0xFF`): the server closes the connection after it. The codes are
-     `BadMagic` (105) when the magic is not `STNP`, `UnsupportedVersion` (104)
+     `BadMagic` (105) when the magic is not `CEIB`, `UnsupportedVersion` (104)
      when your version range does not include 1, and `TooManyConnections` (107)
      when the server is full. That last one arrives **before** you send anything,
      with request id 0.
@@ -91,7 +91,7 @@ These are the types used inside bodies.
 | `uuid`    | 16 raw bytes, in the order of ADR 0008 (the same bytes that the document's `_id` holds) |
 | `opt<T>`  | `u8` tag: 0 is absent, 1 is present and followed by a `T`. Any other tag is `MalformedFrame` |
 | `doc`     | `u32` byte length, then an ADR 0008 document. The server checks it with `DocumentRef::parse`; a document that does not parse gets `InvalidDocument` (210) |
-| `[u8; 4]` | 4 raw bytes (used only for the `Hello` magic `STNP`) |
+| `[u8; 4]` | 4 raw bytes (used only for the `Hello` magic `CEIB`) |
 
 A document is ADR 0008 bytes: a version byte, a container length, a count, the
 entries, the keys and the values. This guide does not describe that layout. Use
@@ -106,7 +106,7 @@ the order listed.
 
 | Opcode | Name         | Body fields | Reply |
 |-------:|--------------|-------------|-------|
-| `0x01` | Hello        | magic `[u8;4]` (`STNP`), min_version `u16`, max_version `u16`, client `str` | `HelloOk` or `Error` |
+| `0x01` | Hello        | magic `[u8;4]` (`CEIB`), min_version `u16`, max_version `u16`, client `str` | `HelloOk` or `Error` |
 | `0x02` | Ping         | none | `Pong` |
 | `0x10` | CreateModel  | name `str`, schema `opt<doc>` | `Ok` |
 | `0x11` | DropModel    | name `str` | `Ok` |
@@ -238,7 +238,7 @@ known category should be treated as a generic error of that category.
 | 102 | FrameTooLarge | no | `body_len` is over `max_frame_body` |
 | 103 | UnknownOpcode | no | the request opcode is not in version 1 |
 | 104 | UnsupportedVersion | no | no version in the client's range is supported |
-| 105 | BadMagic | no | the `Hello` magic is not `STNP` |
+| 105 | BadMagic | no | the `Hello` magic is not `CEIB` |
 | 106 | HandshakeRequired | no | a frame arrived before `Hello` |
 | 107 | TooManyConnections | no | the server is at its connection limit |
 | 108 | ShuttingDown | no | the server is stopping |
@@ -420,7 +420,7 @@ reply, byte for byte.
 
 ```
 > Hello, id 1: header 11 00 00 00 01 00 00 00 01 00 00 00  (body 17 bytes)
-53 54 4e 50 01 00 01 00 07 00 65 78 61 6d 70 6c
+43 45 49 42 01 00 01 00 07 00 65 78 61 6d 70 6c
 65
 
 < HelloOk: header 17 00 00 00 81 00 00 00 01 00 00 00  (body 23 bytes)
@@ -459,7 +459,7 @@ reply, byte for byte.
 
 Reading the frames:
 
-- **Hello** body: magic `STNP`, min version `01 00`, max version `01 00`, client
+- **Hello** body: magic `CEIB`, min version `01 00`, max version `01 00`, client
   name `str` `07 00` + `example`.
 - **HelloOk** body: version `01 00`; `max_frame_body` `00 00 01 01` =
   16,842,752; `batch_target` `00 00 10 00` = 1,048,576; server name `str`

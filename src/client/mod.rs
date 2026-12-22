@@ -23,7 +23,7 @@ use crate::protocol::{
 };
 
 /// The `Hello` magic.
-const MAGIC: [u8; 4] = *b"STNP";
+const MAGIC: [u8; 4] = *b"CEIB";
 /// The only protocol version this client speaks.
 const PROTOCOL_VERSION: u16 = 1;
 /// A buffer that grew past this is shrunk back before the next call.

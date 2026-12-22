@@ -1,9 +1,8 @@
 //! Pins the three magics as literal bytes, seen from outside the crate.
 //!
-//! They are opaque identifiers (ADR 0020): a rename of the project must not
-//! change them, or existing database files, WAL files and version 1 clients
-//! would be rejected. So these tests do not compare against the constants of
-//! the code; they read the bytes that reach the disk and the socket.
+//! They are frozen (ADR 0020): a change to them breaks existing database files,
+//! WAL files and version 1 clients. So these tests do not compare against the
+//! constants of the code; they read the bytes that reach the disk and the socket.
 
 use std::io::{ErrorKind, Read};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -25,7 +24,7 @@ fn database_file_magic() -> anyhow::Result<()> {
     // Closed before the read: on Windows the open file is locked.
     drop(Database::create(&path, PagerOptions::default())?);
     let bytes = std::fs::read(&path)?;
-    ensure!(bytes.get(16..24).context("short file")? == b"STENGDB\0");
+    ensure!(bytes.get(16..24).context("short file")? == b"CEIBADB\0");
     Ok(())
 }
 
@@ -35,7 +34,7 @@ fn wal_file_magic() -> anyhow::Result<()> {
     let path = dir.path().join("t.db");
     drop(Database::create(&path, PagerOptions::default())?);
     let bytes = std::fs::read(wal_path(&path))?;
-    ensure!(bytes.get(..8).context("short WAL")? == b"STENGWAL");
+    ensure!(bytes.get(..8).context("short WAL")? == b"CEIBAWAL");
     Ok(())
 }
 
@@ -91,7 +90,7 @@ fn protocol_magic() -> anyhow::Result<()> {
         .join()
         .map_err(|_| anyhow::anyhow!("client panicked"))?;
 
-    ensure!(body?.starts_with(b"STNP"));
+    ensure!(body?.starts_with(b"CEIB"));
     ensure!(connected.is_err(), "the client connected without a HelloOk");
     Ok(())
 }

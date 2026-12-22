@@ -101,7 +101,7 @@ impl Wire {
         self.send(
             request_id,
             &Request::Hello {
-                magic: *b"STNP",
+                magic: *b"CEIB",
                 min_version: 1,
                 max_version: 1,
                 client: "wire-test",

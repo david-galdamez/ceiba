@@ -115,7 +115,7 @@ fn unsupported_version() -> anyhow::Result<()> {
     w.send(
         4,
         &Request::Hello {
-            magic: *b"STNP",
+            magic: *b"CEIB",
             min_version: 2,
             max_version: 5,
             client: "t",

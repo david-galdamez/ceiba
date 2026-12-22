@@ -398,3 +398,10 @@ c. **Transaction state.** Inside a read-only transaction, an expired snapshot
 d. **Tables and guide.** The error table of ADR 0018 and the guide
    (`docs/guides/wire-protocol.md`) match `src/protocol/error.rs` and
    `src/protocol/request.rs` at commit `265f263`.
+
+### Amendment 3: protocol magic (2026-12-22)
+
+The `Hello` magic is now the 4 bytes `b"CEIB"`. Version 1 stays, and nothing else
+changes. No client was in use, so no compatibility is kept: the old magic gets
+`Error(BadMagic)`. From now on the magic is frozen with version 1. The text above
+keeps the old magic and is not edited. See [ADR 0020](0020-project-name.md).
