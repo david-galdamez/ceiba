@@ -212,10 +212,11 @@ which commits on `Ok` and aborts on `Err`.
 ```
 
 Today the pager, the B+Tree, the WAL and the buffer pool exist. The buffer pool
-is a CLOCK page cache with 1024 frames by default. Committed pages stay in it as
-dirty frames and reach the database file when they are evicted or at a
-checkpoint. The pages an operation changes stay in memory until its WAL record
-is durable (ADR 0006, ADR 0007).
+is a CLOCK page cache with 1024 frames by default. Its frames are always clean,
+so evicting one never writes. Committed pages live in the WAL and reach the
+database file only at a checkpoint or during recovery. The pages an operation
+changes stay in memory until its WAL record is durable (ADR 0006, ADR 0007,
+ADR 0019).
 
 The server is split into four layers in the library. `protocol` holds the frame
 and body codecs, the requests, the replies and the error codes, with no I/O.
