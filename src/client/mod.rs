@@ -53,7 +53,7 @@ impl Default for ClientConfig {
             connect_timeout: Duration::from_secs(10),
             read_timeout: Some(Duration::from_secs(30)),
             write_timeout: Some(Duration::from_secs(30)),
-            client_name: concat!("storage-engine-rs-client/", env!("CARGO_PKG_VERSION")).to_owned(),
+            client_name: concat!("ceiba-client/", env!("CARGO_PKG_VERSION")).to_owned(),
             min_version: PROTOCOL_VERSION,
             max_version: PROTOCOL_VERSION,
         }

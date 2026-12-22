@@ -75,8 +75,6 @@ Unchanged:
 - The on-disk format does not change, and existing files open as before.
 - Protocol version 1 does not change. The two names in the handshake are free
   text, so their content can change without a new version.
-- A `ceiba-server` started without `--db` opens `ceiba.db`. Someone who used the
-  old default gets a new, empty database until they pass `--db se.db`.
 - Log targets are module paths, so they start with `ceiba::`. A filter such as
   `RUST_LOG=storage_engine_rs=debug` stops matching.
 - A test pins the three magics as literal bytes, so that a later rename cannot

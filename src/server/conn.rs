@@ -32,7 +32,7 @@ const MAGIC: [u8; 4] = *b"STNP";
 /// Frames the executor may have built ahead of the socket (ADR 0017).
 const STREAM_QUEUE: usize = 2;
 /// Name sent in `HelloOk`.
-const SERVER_NAME: &str = concat!("storage-engine-rs/", env!("CARGO_PKG_VERSION"));
+const SERVER_NAME: &str = concat!("ceiba/", env!("CARGO_PKG_VERSION"));
 /// A buffer that grew past this is shrunk back after the frame.
 const KEEP_BUFFER: usize = 1024 * 1024;
 

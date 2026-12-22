@@ -18,7 +18,7 @@ use tracing_subscriber::EnvFilter;
 #[command(name = "ceiba-server", version, about)]
 struct Args {
     /// Database file; created when it does not exist.
-    #[arg(long, default_value = "se.db")]
+    #[arg(long, default_value = "ceiba.db")]
     db: PathBuf,
     /// Address to listen on. There is no authentication or TLS.
     #[arg(long, default_value = "127.0.0.1:7878")]

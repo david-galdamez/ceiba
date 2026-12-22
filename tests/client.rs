@@ -131,7 +131,7 @@ fn connect_and_ping() -> anyhow::Result<()> {
     ensure!(client.version() == 1);
     ensure!(client.max_frame_body() == MAX_FRAME_BODY);
     ensure!(client.batch_target() > 0);
-    ensure!(client.server_name().starts_with("storage-engine-rs/"));
+    ensure!(client.server_name().starts_with("ceiba/"));
     client.ping()?;
     client.ping()?;
     Ok(())
