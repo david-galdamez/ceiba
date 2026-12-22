@@ -7,13 +7,13 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use storage_engine_rs::storage::btree::{BTree, verify_tree};
-use storage_engine_rs::storage::pager::{
+use ceiba::storage::btree::{BTree, verify_tree};
+use ceiba::storage::pager::{
     disk::{Pager, PagerOptions},
     error::PagerError,
     types::{PageId, PageSize},
 };
-use storage_engine_rs::storage::wal::log::{SyncMode, wal_path};
+use ceiba::storage::wal::log::{SyncMode, wal_path};
 
 const PS: usize = 512;
 

@@ -22,14 +22,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, bail, ensure};
+use ceiba::storage::btree::error::BTreeError;
+use ceiba::storage::btree::node::max_key_len;
+use ceiba::storage::btree::overflow::overflow_capacity;
+use ceiba::storage::btree::{BTree, verify_file};
+use ceiba::storage::pager::disk::Pager;
+use ceiba::storage::wal::{format::LogReader, log::wal_path};
 use db::{new_pager, page_size, temp_db};
 use shape::{blank, height, numbered_entries};
-use storage_engine_rs::storage::btree::error::BTreeError;
-use storage_engine_rs::storage::btree::node::max_key_len;
-use storage_engine_rs::storage::btree::overflow::overflow_capacity;
-use storage_engine_rs::storage::btree::{BTree, verify_file};
-use storage_engine_rs::storage::pager::disk::Pager;
-use storage_engine_rs::storage::wal::{format::LogReader, log::wal_path};
 use tempfile::TempDir;
 
 /// Number of valid records in the WAL file of the database at `db`.

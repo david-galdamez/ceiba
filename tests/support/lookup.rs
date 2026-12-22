@@ -4,8 +4,8 @@
 //! that includes it must use all of it, or `dead_code` fires.
 
 use anyhow::ensure;
-use storage_engine_rs::storage::btree::BTree;
-use storage_engine_rs::storage::pager::disk::Pager;
+use ceiba::storage::btree::BTree;
+use ceiba::storage::pager::disk::Pager;
 
 pub fn get(tree: BTree, pager: &Pager, key: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
     let mut out = Vec::new();

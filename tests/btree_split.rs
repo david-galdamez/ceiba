@@ -37,18 +37,18 @@ use std::collections::BTreeMap;
 use anyhow::{Context, bail, ensure};
 use btree_check::{Entries, check_tree, leaf_chain};
 use build::{bulk_load, write_leaf};
+use ceiba::storage::btree::BTree;
+use ceiba::storage::btree::error::NodeError;
+use ceiba::storage::btree::internal::InternalNode;
+use ceiba::storage::btree::leaf::{LeafNode, LeafNodeMut};
+use ceiba::storage::btree::node::ValueRef;
+use ceiba::storage::pager::disk::Pager;
+use ceiba::storage::pager::error::PageError;
+use ceiba::storage::pager::types::PageId;
 use db::{PAGE_SIZE, new_pager, temp_db};
 use lookup::{ensure_missing, ensure_value, get};
 use proptest::prelude::*;
 use shape::{blank, height, numbered_entries};
-use storage_engine_rs::storage::btree::BTree;
-use storage_engine_rs::storage::btree::error::NodeError;
-use storage_engine_rs::storage::btree::internal::InternalNode;
-use storage_engine_rs::storage::btree::leaf::{LeafNode, LeafNodeMut};
-use storage_engine_rs::storage::btree::node::ValueRef;
-use storage_engine_rs::storage::pager::disk::Pager;
-use storage_engine_rs::storage::pager::error::PageError;
-use storage_engine_rs::storage::pager::types::PageId;
 
 const VALUE: [u8; 20] = [7u8; 20];
 

@@ -24,12 +24,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use ceiba::storage::pager::disk::{Pager, PagerOptions};
+use ceiba::storage::pager::page::{PageType, page_type};
+use ceiba::storage::pager::slotted::{SlottedPage, SlottedPageMut};
+use ceiba::storage::pager::types::{PageId, PageSize};
+use ceiba::storage::wal::log::wal_path;
 use clap::Parser;
-use storage_engine_rs::storage::pager::disk::{Pager, PagerOptions};
-use storage_engine_rs::storage::pager::page::{PageType, page_type};
-use storage_engine_rs::storage::pager::slotted::{SlottedPage, SlottedPageMut};
-use storage_engine_rs::storage::pager::types::{PageId, PageSize};
-use storage_engine_rs::storage::wal::log::wal_path;
 
 /// Words inserted in this order, each at its sorted position.
 const WORDS: [&str; 3] = ["cherry", "apple", "banana"];

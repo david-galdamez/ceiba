@@ -11,10 +11,10 @@ mod db;
 use std::collections::BTreeMap;
 
 use anyhow::ensure;
+use ceiba::catalog::{CatalogError, Database};
+use ceiba::document::{DocumentBuilder, Uuid, json};
 use db::{new_pager, temp_db};
 use proptest::prelude::*;
-use storage_engine_rs::catalog::{CatalogError, Database};
-use storage_engine_rs::document::{DocumentBuilder, Uuid, json};
 
 fn new_db(path: &std::path::Path) -> anyhow::Result<Database> {
     Ok(Database::from_pager(new_pager(path)?)?)

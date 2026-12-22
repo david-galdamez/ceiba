@@ -75,15 +75,15 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use anyhow::{Context, ensure};
-use proptest::prelude::*;
-use proptest::sample::Index;
-use storage_engine_rs::storage::pager::error::PageError;
-use storage_engine_rs::storage::pager::freelist::encode_free_page;
-use storage_engine_rs::storage::pager::page::PageType;
-use storage_engine_rs::storage::pager::slotted::{
+use ceiba::storage::pager::error::PageError;
+use ceiba::storage::pager::freelist::encode_free_page;
+use ceiba::storage::pager::page::PageType;
+use ceiba::storage::pager::slotted::{
     SLOT_SIZE, SLOTTED_HEADER_SIZE, SlottedPage, SlottedPageMut, max_cell_len,
 };
-use storage_engine_rs::storage::pager::types::PageSize;
+use ceiba::storage::pager::types::PageSize;
+use proptest::prelude::*;
+use proptest::sample::Index;
 
 use common::{
     add, cells_of, check_compacted, check_free_gap_zeroed, check_invariants, check_no_holes,

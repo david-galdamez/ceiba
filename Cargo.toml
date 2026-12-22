@@ -1,5 +1,5 @@
 [package]
-name = "storage-engine-rs"
+name = "ceiba"
 version = "0.1.0"
 edition = "2024"
 
@@ -15,16 +15,16 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 
 [[bin]]
-name = "storage-engine-rs"
+name = "ceiba-repl"
 path = "src/main.rs"
 
 [[bin]]
-name = "se-server"
-path = "src/bin/se-server.rs"
+name = "ceiba-server"
+path = "src/bin/ceiba-server.rs"
 
 [[bin]]
-name = "se-client"
-path = "src/bin/se-client.rs"
+name = "ceiba-client"
+path = "src/bin/ceiba-client.rs"
 
 [lints.clippy]
 pedantic = { level = "deny", priority = -1 }

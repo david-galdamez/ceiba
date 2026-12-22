@@ -4,7 +4,7 @@
 use std::{fs, os::unix::fs::FileExt, path::Path};
 
 use anyhow::{Result, ensure};
-use storage_engine_rs::storage::{
+use ceiba::storage::{
     pager::{
         disk::{Pager, PagerOptions},
         error::PagerError,
@@ -68,7 +68,7 @@ fn append(path: &Path, pages: &[(u32, Builder)]) -> Result<()> {
         ps()?,
         imgs.iter().map(|(id, i)| (*id, i.as_slice())),
     )?;
-    wal.append(&rec, storage_engine_rs::storage::wal::log::SyncMode::Off)?;
+    wal.append(&rec, ceiba::storage::wal::log::SyncMode::Off)?;
     Ok(())
 }
 

@@ -54,16 +54,14 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, ensure};
+use ceiba::storage::pager::codec::{write_bytes, write_u16, write_u32};
+use ceiba::storage::pager::crc32::crc32;
+use ceiba::storage::pager::disk::{Pager, PagerOptions};
+use ceiba::storage::pager::error::{PageError, PagerError};
+use ceiba::storage::pager::file_header::FileHeader;
+use ceiba::storage::pager::page::{PageType, set_page_lsn, set_page_type, verify_checksum};
+use ceiba::storage::pager::types::{PageId, PageSize};
 use proptest::prelude::*;
-use storage_engine_rs::storage::pager::codec::{write_bytes, write_u16, write_u32};
-use storage_engine_rs::storage::pager::crc32::crc32;
-use storage_engine_rs::storage::pager::disk::{Pager, PagerOptions};
-use storage_engine_rs::storage::pager::error::{PageError, PagerError};
-use storage_engine_rs::storage::pager::file_header::FileHeader;
-use storage_engine_rs::storage::pager::page::{
-    PageType, set_page_lsn, set_page_type, verify_checksum,
-};
-use storage_engine_rs::storage::pager::types::{PageId, PageSize};
 use tempfile::TempDir;
 
 /// Page sizes allowed by ADR 0001 that the tests cover: smallest, default, largest.

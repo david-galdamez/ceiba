@@ -5,9 +5,9 @@
 //! includes it must use all of it, or `dead_code` fires.
 
 use anyhow::Context;
-use storage_engine_rs::storage::btree::internal::InternalNode;
-use storage_engine_rs::storage::pager::disk::Pager;
-use storage_engine_rs::storage::pager::types::PageId;
+use ceiba::storage::btree::internal::InternalNode;
+use ceiba::storage::pager::disk::Pager;
+use ceiba::storage::pager::types::PageId;
 
 use crate::db::PAGE_SIZE;
 

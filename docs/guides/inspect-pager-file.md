@@ -56,8 +56,8 @@ xxd -s 0x200 -l 512 target/pager-demo.db          # one page
 
 The checksum is a CRC32 (IEEE) of bytes `[4, page_size)`: everything in the page
 **except** the checksum field itself. The pager stamps it on every write and
-checks it on every read. For page 0 below, the bytes `88 0a 43 32` are the
-little-endian u32 `0x32430a88`, and the CRC32 of the other 508 bytes of page 0
+checks it on every read. For page 0 below, the bytes `11 ea 85 88` are the
+little-endian u32 `0x8885ea11`, and the CRC32 of the other 508 bytes of page 0
 is exactly that value. (The checksum of every page changes whenever its page LSN changes, because the
 LSN is inside the checksummed bytes.)
 
@@ -69,8 +69,8 @@ and moves the reserved bytes to offset 48. See
 version 2").
 
 ```
-00000000: 880a 4332 0100 0000 e810 0000 0000 0000  ..C2............
-00000010: 5354 454e 4744 4200 0200 0000 0002 0000  STENGDB.........
+00000000: 11ea 8588 0100 0000 e810 0000 0000 0000  ................
+00000010: 4345 4942 4144 4200 0200 0000 0002 0000  CEIBADB.........
 00000020: 0500 0000 0400 0000 0200 0000 0000 0000  ................
 00000030: 0000 0000 0000 0000 0000 0000 0000 0000  ................
 *
@@ -78,11 +78,11 @@ version 2").
 
 | Bytes (hex)               | Offset | Field |
 |---------------------------|--------|-------|
-| `88 0a 43 32`             | 0      | checksum = `0x32430a88` |
+| `11 ea 85 88`             | 0      | checksum = `0x8885ea11` |
 | `01`                      | 4      | page type 1 = file header |
 | `00 00 00`                | 5      | reserved |
 | `e8 10 00 00 00 00 00 00` | 8      | page LSN = `0x10e8` = 4328 (the last operation that wrote page 0, `free_page(4)`) |
-| `53 54 45 4e 47 44 42 00` | 16     | magic `STENGDB\0` |
+| `43 45 49 42 41 44 42 00` | 16     | magic `CEIBADB\0` |
 | `02 00`                   | 24     | format version = 2 |
 | `00 00`                   | 26     | reserved |
 | `00 02 00 00`             | 28     | page size = `0x200` = 512 |
@@ -201,8 +201,8 @@ valid records ("redo only").
 database file and empties the WAL. What is left is only the 32-byte header:
 
 ```
-00000000: 5354 454e 4757 414c 0100 0000 0002 0000  STENGWAL........
-00000010: 0815 0000 0000 0000 0000 0000 52e7 b3f3  ............R...
+00000000: 4345 4942 4157 414c 0100 0000 0002 0000  CEIBAWAL........
+00000010: 0815 0000 0000 0000 0000 0000 e8b6 22c0  ..............".
 ```
 
 ```bash
@@ -211,13 +211,13 @@ xxd target/pager-demo.db-wal
 
 | Bytes (hex)               | Offset | Field |
 |---------------------------|--------|-------|
-| `53 54 45 4e 47 57 41 4c` | 0      | magic `STENGWAL` |
+| `43 45 49 42 41 57 41 4c` | 0      | magic `CEIBAWAL` |
 | `01 00`                   | 8      | version = 1 |
 | `00 00`                   | 10     | reserved |
 | `00 02 00 00`             | 12     | page size = `0x200` = 512 (must equal the database's) |
 | `08 15 00 00 00 00 00 00` | 16     | `base_lsn` = `0x1508` = 5384: the LSN of byte 0 of this WAL |
 | `00 00 00 00`             | 24     | reserved |
-| `52 e7 b3 f3`             | 28     | CRC32 of bytes `[0, 28)` = `0xf3b3e752` |
+| `e8 b6 22 c0`             | 28     | CRC32 of bytes `[0, 28)` = `0xc022b6e8` |
 
 The **LSN** (log sequence number) of a record is `base_lsn + its offset in the
 WAL`, so it never goes below 32 (the header size), and 0 is reserved for pages
@@ -279,7 +279,7 @@ model's own tree. Terminal 1:
 ```bash
 cargo build
 rm -f target/wal-demo.db target/wal-demo.db-wal
-./target/debug/storage-engine-rs target/wal-demo.db
+./target/debug/ceiba-repl target/wal-demo.db
 ```
 
 ```
@@ -300,10 +300,10 @@ xxd -s 12356 -l 32 target/wal-demo.db-wal
 
 ```
 -rw-r--r-- 1 ... 16480 ... target/wal-demo.db-wal
-00000000: 5354 454e 4757 414c 0100 0000 0010 0000  STENGWAL........
-00000010: 4020 0000 0000 0000 0000 0000 dcef 0570  @ .............p
-00000020: 2dc7 3654 2430 0000 6020 0000 0000 0000  -.6T$0..` ......
-00000030: 0100 0000 0300 0000 0000 0000 da27 fdfb  .............'..
+00000000: 4345 4942 4157 414c 0100 0000 0010 0000  CEIBAWAL........
+00000010: 4020 0000 0000 0000 0000 0000 66be 9443  @ ..........f..C
+00000020: 199d 4be5 2430 0000 6020 0000 0000 0000  ..K.$0..` ......
+00000030: 0100 0000 0300 0000 0000 0000 b9cb 118a  ................
 00003044: b2a9 70b5 1c10 0000 8450 0000 0000 0000  ..p......P......
 00003054: 0100 0000 0100 0000 0200 0000 e8ee c54b  ...............K
 ```
@@ -358,8 +358,8 @@ xxd target/wal-demo.db-wal
 ```
 
 ```
-00000000: 5354 454e 4757 414c 0100 0000 0010 0000  STENGWAL........
-00000010: a060 0000 0000 0000 0000 0000 dbf5 d8ee  .`..............
+00000000: 4345 4942 4157 414c 0100 0000 0010 0000  CEIBAWAL........
+00000010: a060 0000 0000 0000 0000 0000 61a4 49dd  .`..........a.I.
 ```
 
 `base_lsn` is now `a0 60 ...` = `0x60a0` = 24736 = 8256 + 16480 (the old base
@@ -383,20 +383,21 @@ The WAL is now 4156 bytes: 32 + one record of 4124 (one page image, page 2).
 From another terminal, kill the REPL without letting it exit:
 
 ```bash
-pgrep -af '^./target/debug/storage-engine-rs'    # find the process id
+pgrep -af '^./target/debug/ceiba-repl'           # find the process id
 kill -9 <pid>
 ls -l target/wal-demo.db-wal                     # still 4156 bytes
 ```
 
-(`pkill -x` does not work here: it matches names truncated to 15 characters,
-and `storage-engine-rs` has 17. Do not use `pkill -f` with a pattern that also
-appears in your own command line. If you started the REPL with `cargo run`,
-killing `cargo` may not kill the child process.)
+(`pkill -x` matches the process name, which Linux truncates to 15 characters.
+`ceiba-repl` has 10, so `pkill -x ceiba-repl` matches it: `pgrep -x ceiba-repl`
+finds a REPL started with `./target/debug/ceiba-repl`. Do not use `pkill -f`
+with a pattern that also appears in your own command line. If you started the
+REPL with `cargo run`, killing `cargo` may not kill the child process.)
 
 Start the REPL again and list the model:
 
 ```
-$ ./target/debug/storage-engine-rs target/wal-demo.db
+$ ./target/debug/ceiba-repl target/wal-demo.db
 recovered 1 operation (1 page) from target/wal-demo.db-wal
 $ scan users
 01a23350-cc33-7acb-b9d0-e512fcdc9e2e : {"_id":{"$uuid":"01a23350-cc33-7acb-b9d0-e512fcdc9e2e"},"a":1}

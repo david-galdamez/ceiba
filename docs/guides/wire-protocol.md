@@ -18,9 +18,9 @@ of meaning of an existing code bumps the version (see [Versioning](#versioning))
   opcode says which one a frame is: requests are `0x01` to `0x52`, replies are
   `0x80` to `0x8B` and `0xFF`.
 - Field names below are the names in the Rust code. They are for reference only.
-- The server listens on `127.0.0.1:7878` by default (`se-server --listen`). There
-  is no TLS and no authentication. Do not expose the port to a network you do not
-  trust.
+- The server listens on `127.0.0.1:7878` by default
+  (`ceiba-server --listen`). There is no TLS and no authentication. Do not expose
+  the port to a network you do not trust.
 
 ## Connection and handshake
 
@@ -30,7 +30,7 @@ of meaning of an existing code bumps the version (see [Versioning](#versioning))
    - `HelloOk` (`0x81`): the connection is ready. Keep the `version`,
      `max_frame_body` and `batch_target` it announces.
    - `Error` (`0xFF`): the server closes the connection after it. The codes are
-     `BadMagic` (105) when the magic is not `STNP`, `UnsupportedVersion` (104)
+     `BadMagic` (105) when the magic is not `CEIB`, `UnsupportedVersion` (104)
      when your version range does not include 1, and `TooManyConnections` (107)
      when the server is full. That last one arrives **before** you send anything,
      with request id 0.
@@ -91,7 +91,7 @@ These are the types used inside bodies.
 | `uuid`    | 16 raw bytes, in the order of ADR 0008 (the same bytes that the document's `_id` holds) |
 | `opt<T>`  | `u8` tag: 0 is absent, 1 is present and followed by a `T`. Any other tag is `MalformedFrame` |
 | `doc`     | `u32` byte length, then an ADR 0008 document. The server checks it with `DocumentRef::parse`; a document that does not parse gets `InvalidDocument` (210) |
-| `[u8; 4]` | 4 raw bytes (used only for the `Hello` magic `STNP`) |
+| `[u8; 4]` | 4 raw bytes (used only for the `Hello` magic `CEIB`) |
 
 A document is ADR 0008 bytes: a version byte, a container length, a count, the
 entries, the keys and the values. This guide does not describe that layout. Use
@@ -106,7 +106,7 @@ the order listed.
 
 | Opcode | Name         | Body fields | Reply |
 |-------:|--------------|-------------|-------|
-| `0x01` | Hello        | magic `[u8;4]` (`STNP`), min_version `u16`, max_version `u16`, client `str` | `HelloOk` or `Error` |
+| `0x01` | Hello        | magic `[u8;4]` (`CEIB`), min_version `u16`, max_version `u16`, client `str` | `HelloOk` or `Error` |
 | `0x02` | Ping         | none | `Pong` |
 | `0x10` | CreateModel  | name `str`, schema `opt<doc>` | `Ok` |
 | `0x11` | DropModel    | name `str` | `Ok` |
@@ -238,7 +238,7 @@ known category should be treated as a generic error of that category.
 | 102 | FrameTooLarge | no | `body_len` is over `max_frame_body` |
 | 103 | UnknownOpcode | no | the request opcode is not in version 1 |
 | 104 | UnsupportedVersion | no | no version in the client's range is supported |
-| 105 | BadMagic | no | the `Hello` magic is not `STNP` |
+| 105 | BadMagic | no | the `Hello` magic is not `CEIB` |
 | 106 | HandshakeRequired | no | a frame arrived before `Hello` |
 | 107 | TooManyConnections | no | the server is at its connection limit |
 | 108 | ShuttingDown | no | the server is stopping |
@@ -403,7 +403,7 @@ What a driver should do:
 
 ## Worked example: a session in hex
 
-The session below was run against `se-server` on a new database file. The
+The session below was run against `ceiba-server` on a new database file. The
 requests are the bytes that the crate's codec produces. The replies are the bytes
 that the server sent. Each reply was decoded again with the codec and matched
 its request. The session runs `CreateModel` first, because `Insert` needs the
@@ -420,13 +420,12 @@ reply, byte for byte.
 
 ```
 > Hello, id 1: header 11 00 00 00 01 00 00 00 01 00 00 00  (body 17 bytes)
-53 54 4e 50 01 00 01 00 07 00 65 78 61 6d 70 6c
+43 45 49 42 01 00 01 00 07 00 65 78 61 6d 70 6c
 65
 
-< HelloOk: header 23 00 00 00 81 00 00 00 01 00 00 00  (body 35 bytes)
-01 00 00 00 01 01 00 00 10 00 17 00 73 74 6f 72
-61 67 65 2d 65 6e 67 69 6e 65 2d 72 73 2f 30 2e
-31 2e 30
+< HelloOk: header 17 00 00 00 81 00 00 00 01 00 00 00  (body 23 bytes)
+01 00 00 00 01 01 00 00 10 00 0b 00 63 65 69 62
+61 2f 30 2e 31 2e 30
 
 > CreateModel "people", id 2: header 09 00 00 00 10 00 00 00 02 00 00 00  (body 9 bytes)
 06 00 70 65 6f 70 6c 65 00
@@ -460,11 +459,12 @@ reply, byte for byte.
 
 Reading the frames:
 
-- **Hello** body: magic `STNP`, min version `01 00`, max version `01 00`, client
+- **Hello** body: magic `CEIB`, min version `01 00`, max version `01 00`, client
   name `str` `07 00` + `example`.
 - **HelloOk** body: version `01 00`; `max_frame_body` `00 00 01 01` =
   16,842,752; `batch_target` `00 00 10 00` = 1,048,576; server name `str`
-  `17 00` + `storage-engine-rs/0.1.0`.
+  `0b 00` + `ceiba/0.1.0`. That is 2 + 4 + 4 + 2 + 11 = 23 bytes, the body
+  length in the header.
 - **CreateModel** body: name `str` `06 00` + `people`, then `opt` tag `00` (no
   schema). **Ok** has an empty body.
 - **Insert** body: model `str` `06 00` + `people`, then the document: length

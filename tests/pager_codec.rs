@@ -11,12 +11,12 @@
 //! - `slice` borrows from the buffer without copying.
 
 use anyhow::{Context, ensure};
-use proptest::prelude::*;
-use storage_engine_rs::storage::pager::codec::{
+use ceiba::storage::pager::codec::{
     read_u8, read_u16, read_u32, read_u64, slice, write_bytes, write_u8, write_u16, write_u32,
     write_u64,
 };
-use storage_engine_rs::storage::pager::error::PageError;
+use ceiba::storage::pager::error::PageError;
+use proptest::prelude::*;
 
 // ---------------------------------------------------------------------------
 // Byte order

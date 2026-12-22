@@ -8,11 +8,11 @@ use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use anyhow::{Result, ensure};
+use ceiba::catalog::{CatalogError, Database};
+use ceiba::document::{DocumentBuilder, DocumentRef, Uuid, Value, json};
+use ceiba::query::pipeline::Pipeline;
+use ceiba::query::{QueryError, aggregate, explain_aggregate, parse_pipeline};
 use db::{new_pager, temp_db};
-use storage_engine_rs::catalog::{CatalogError, Database};
-use storage_engine_rs::document::{DocumentBuilder, DocumentRef, Uuid, Value, json};
-use storage_engine_rs::query::pipeline::Pipeline;
-use storage_engine_rs::query::{QueryError, aggregate, explain_aggregate, parse_pipeline};
 
 const fn id(n: u8) -> Uuid {
     Uuid::from_bytes([n; 16])
@@ -318,8 +318,8 @@ fn sort_mixed_types_follow_the_type_order() -> Result<()> {
 
 #[test]
 fn sort_matches_order_compare() -> Result<()> {
+    use ceiba::document::order::compare;
     use std::cmp::Ordering;
-    use storage_engine_rs::document::order::compare;
     ensure!(compare(Value::Null, Value::Int64(0)) == Ordering::Less);
     ensure!(compare(Value::Int64(3), Value::Float64(1.5)) == Ordering::Greater);
     ensure!(compare(Value::Float64(1.5), Value::String("a")) == Ordering::Less);
@@ -650,7 +650,7 @@ fn group_equal_numbers_share_a_group_and_keep_the_first_id() -> Result<()> {
 fn insert_k(
     db: &mut Database,
     n: u8,
-    f: impl FnOnce(&mut DocumentBuilder<'_>) -> Result<(), storage_engine_rs::document::DocumentError>,
+    f: impl FnOnce(&mut DocumentBuilder<'_>) -> Result<(), ceiba::document::DocumentError>,
 ) -> Result<()> {
     let mut buf = Vec::new();
     let mut b = DocumentBuilder::new(&mut buf);

@@ -4,7 +4,7 @@
 //!
 //! | Offset | Size | Field                                   |
 //! |--------|------|-----------------------------------------|
-//! | 0      | 8    | magic: `STENGWAL`                       |
+//! | 0      | 8    | magic: `CEIBAWAL`                       |
 //! | 8      | 2    | version: u16, 1                         |
 //! | 10     | 2    | reserved                                |
 //! | 12     | 4    | `page_size`: u32                        |
@@ -37,8 +37,8 @@ use crate::storage::{
     wal::error::WalError,
 };
 
-/// Identifies a WAL file: ASCII `STENGWAL`.
-pub const MAGIC: [u8; 8] = *b"STENGWAL";
+/// Identifies a WAL file: ASCII `CEIBAWAL`.
+pub const MAGIC: [u8; 8] = *b"CEIBAWAL";
 /// WAL format version written by this build.
 pub const VERSION: u16 = 1;
 /// Size of the WAL header in bytes. Also the smallest possible LSN.

@@ -121,7 +121,7 @@ impl<'a> FindRequest<'a> {
 pub enum Request<'a> {
     /// Opens the connection and proposes a version range.
     Hello {
-        /// Must be `b"STNP"`; the handshake checks it.
+        /// Must be `b"CEIB"`; the handshake checks it.
         magic: [u8; 4],
         /// Lowest version the client speaks.
         min_version: u16,
@@ -513,7 +513,7 @@ mod tests {
         };
         vec![
             Request::Hello {
-                magic: *b"STNP",
+                magic: *b"CEIB",
                 min_version: 1,
                 max_version: 2,
                 client: "c",
@@ -621,14 +621,14 @@ mod tests {
     #[test]
     fn known_bytes() -> anyhow::Result<()> {
         let hello = Request::Hello {
-            magic: *b"STNP",
+            magic: *b"CEIB",
             min_version: 1,
             max_version: 2,
             client: "ab",
         };
         let (op, body) = encode(&hello)?;
         ensure!(op == 0x01);
-        ensure!(body == [b'S', b'T', b'N', b'P', 1, 0, 2, 0, 2, 0, b'a', b'b']);
+        ensure!(body == [b'C', b'E', b'I', b'B', 1, 0, 2, 0, 2, 0, b'a', b'b']);
 
         let (op, body) = encode(&Request::CreateIndex {
             model: "m",

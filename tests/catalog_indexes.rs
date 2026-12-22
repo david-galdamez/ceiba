@@ -11,10 +11,10 @@ mod db;
 use std::ops::Bound;
 
 use anyhow::{Context, ensure};
+use ceiba::catalog::{CatalogError, Database};
+use ceiba::document::{DocumentBuilder, Uuid, json};
+use ceiba::storage::engine::{Direction, EngineCursor, StorageEngine};
 use db::{new_pager, temp_db};
-use storage_engine_rs::catalog::{CatalogError, Database};
-use storage_engine_rs::document::{DocumentBuilder, Uuid, json};
-use storage_engine_rs::storage::engine::{Direction, EngineCursor, StorageEngine};
 
 fn new_db(path: &std::path::Path) -> anyhow::Result<Database> {
     Ok(Database::from_pager(new_pager(path)?)?)
@@ -322,7 +322,7 @@ fn verify_detects_a_missing_index_entry() -> anyhow::Result<()> {
     let root = listing(&db)?.first().context("no index")?.3;
     let tree = db
         .engine()
-        .open_tree(storage_engine_rs::storage::pager::types::PageId::new(root))?;
+        .open_tree(ceiba::storage::pager::types::PageId::new(root))?;
     let key = {
         let mut cursor =
             db.engine()
@@ -343,7 +343,7 @@ fn verify_detects_an_extra_index_entry() -> anyhow::Result<()> {
     let root = listing(&db)?.first().context("no index")?.3;
     let tree = db
         .engine()
-        .open_tree(storage_engine_rs::storage::pager::types::PageId::new(root))?;
+        .open_tree(ceiba::storage::pager::types::PageId::new(root))?;
     tree.put(db.engine_mut().pager_mut(), &[0xFF; 20], &[])?;
     ensure!(matches!(db.verify(), Err(CatalogError::CorruptCatalog(_))));
     Ok(())

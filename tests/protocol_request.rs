@@ -1,9 +1,9 @@
 //! Tests for `protocol::request` (phase 11, step 2): round trip of every
 //! request through an owned model, and robustness on arbitrary bytes.
 
+use ceiba::document::{DocumentBuilder, DocumentRef, Uuid};
+use ceiba::protocol::{BodyWriter, FindRequest, Request, opcode};
 use proptest::prelude::*;
-use storage_engine_rs::document::{DocumentBuilder, DocumentRef, Uuid};
-use storage_engine_rs::protocol::{BodyWriter, FindRequest, Request, opcode};
 
 fn fail(e: impl std::fmt::Display) -> TestCaseError {
     TestCaseError::fail(e.to_string())

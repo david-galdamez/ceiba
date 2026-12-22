@@ -8,16 +8,16 @@ use std::ops::Bound;
 use std::path::Path;
 
 use anyhow::{Result, ensure};
+use ceiba::catalog::{CatalogError, Database};
+use ceiba::document::{DocumentBuilder, DocumentRef, Uuid, json};
+use ceiba::query::exec::{delete_many, update_many};
+use ceiba::query::filter::Filter;
+use ceiba::query::update::Update;
+use ceiba::query::{QueryError, parse_json};
+use ceiba::storage::btree::error::BTreeError;
+use ceiba::storage::engine::{Direction, EngineCursor};
+use ceiba::storage::pager::error::PagerError;
 use db::{new_pager, temp_db};
-use storage_engine_rs::catalog::{CatalogError, Database};
-use storage_engine_rs::document::{DocumentBuilder, DocumentRef, Uuid, json};
-use storage_engine_rs::query::exec::{delete_many, update_many};
-use storage_engine_rs::query::filter::Filter;
-use storage_engine_rs::query::update::Update;
-use storage_engine_rs::query::{QueryError, parse_json};
-use storage_engine_rs::storage::btree::error::BTreeError;
-use storage_engine_rs::storage::engine::{Direction, EngineCursor};
-use storage_engine_rs::storage::pager::error::PagerError;
 
 const fn id(n: u8) -> Uuid {
     Uuid::from_bytes([n; 16])

@@ -5,12 +5,12 @@
 mod doc_model;
 
 use anyhow::{Context, ensure};
+use ceiba::catalog::CatalogError;
+use ceiba::catalog::schema::{check_schema, validate};
+use ceiba::document::{DocumentBuilder, DocumentRef, json as doc_json};
 use doc_model::{Model, feed_members, model, same_members};
 use proptest::prelude::*;
 use serde_json::{Value as Json, json};
-use storage_engine_rs::catalog::CatalogError;
-use storage_engine_rs::catalog::schema::{check_schema, validate};
-use storage_engine_rs::document::{DocumentBuilder, DocumentRef, json as doc_json};
 
 fn bytes(text: &str) -> anyhow::Result<Vec<u8>> {
     let mut out = Vec::new();

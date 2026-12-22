@@ -2,10 +2,10 @@
 //! rejections, error paths, valid forms and no panics on random filters.
 
 use anyhow::{Result, bail, ensure};
+use ceiba::document::DocumentRef;
+use ceiba::query::filter::Filter;
+use ceiba::query::{MAX_FILTER_CLAUSES, MAX_IN_LEN, QueryError, parse_json};
 use proptest::prelude::*;
-use storage_engine_rs::document::DocumentRef;
-use storage_engine_rs::query::filter::Filter;
-use storage_engine_rs::query::{MAX_FILTER_CLAUSES, MAX_IN_LEN, QueryError, parse_json};
 
 /// Parses `json` as a filter and checks it.
 fn check(json: &str) -> Result<Result<(), QueryError>> {

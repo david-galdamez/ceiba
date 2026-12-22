@@ -1,5 +1,5 @@
-//! Parity of `se-client` with the REPL (phase 11, step 11): the same script
-//! runs through the REPL on its own database and through `se-client` against
+//! Parity of `ceiba-client` with the REPL (phase 11, step 11): the same script
+//! runs through the REPL on its own database and through `ceiba-client` against
 //! an in-process server, and the transcripts must match after a minimal
 //! normalisation.
 //!
@@ -10,7 +10,7 @@
 //! - every UUID becomes `<uuid>` (the ids are random);
 //! - the layer prefix of an error line (`Catalog error: `, `Query error: `,
 //!   ...) and the client's `Server error: ` both become `error: `, because
-//!   the wire carries the message but not the layer (see `se-client.rs`);
+//!   the wire carries the message but not the layer (see `ceiba-client.rs`);
 //! - the numbers of `stats` and `checkpoint` lines (counters and WAL sizes
 //!   depend on the history of the process).
 
@@ -20,9 +20,9 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
-use storage_engine_rs::catalog::Database;
-use storage_engine_rs::server::{Server, ServerConfig, ServerHandle};
-use storage_engine_rs::storage::pager::disk::PagerOptions;
+use ceiba::catalog::Database;
+use ceiba::server::{Server, ServerConfig, ServerHandle};
+use ceiba::storage::pager::disk::PagerOptions;
 use tempfile::TempDir;
 
 /// A server on a temporary database and a loopback port chosen by the OS.
@@ -215,13 +215,13 @@ fn normalise(transcript: &str) -> String {
 }
 
 fn repl(db: &std::path::Path) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_storage-engine-rs"));
+    let mut c = Command::new(env!("CARGO_BIN_EXE_ceiba-repl"));
     c.arg(db);
     c
 }
 
 fn client(addr: SocketAddr) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_se-client"));
+    let mut c = Command::new(env!("CARGO_BIN_EXE_ceiba-client"));
     c.arg("--connect").arg(addr.to_string());
     c
 }

@@ -8,14 +8,14 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
-use storage_engine_rs::catalog::Database;
-use storage_engine_rs::client::{Client, ClientConfig, ClientError};
-use storage_engine_rs::protocol::{
+use ceiba::catalog::Database;
+use ceiba::client::{Client, ClientConfig, ClientError};
+use ceiba::protocol::{
     BodyWriter, ErrorCode, FrameHeader, HEADER_LEN, MAX_FRAME_BODY, ProtocolError, Request,
     Response, TxnState, response_opcode,
 };
-use storage_engine_rs::server::{Server, ServerConfig, ServerHandle};
-use storage_engine_rs::storage::pager::disk::PagerOptions;
+use ceiba::server::{Server, ServerConfig, ServerHandle};
+use ceiba::storage::pager::disk::PagerOptions;
 use tempfile::TempDir;
 
 /// A server on a temporary database and a loopback port chosen by the OS.
@@ -131,7 +131,7 @@ fn connect_and_ping() -> anyhow::Result<()> {
     ensure!(client.version() == 1);
     ensure!(client.max_frame_body() == MAX_FRAME_BODY);
     ensure!(client.batch_target() > 0);
-    ensure!(client.server_name().starts_with("storage-engine-rs/"));
+    ensure!(client.server_name().starts_with("ceiba/"));
     client.ping()?;
     client.ping()?;
     Ok(())

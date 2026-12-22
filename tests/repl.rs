@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
 fn run_repl(db: &std::path::Path, input: impl AsRef<[u8]>) -> anyhow::Result<String> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_storage-engine-rs"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ceiba-repl"))
         .arg(db)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -38,7 +38,7 @@ fn data_survives_restart_and_eof_ends_repl() -> anyhow::Result<()> {
 fn killed_repl_recovers_on_next_start() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("repl.db");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_storage-engine-rs"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ceiba-repl"))
         .arg(&db)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -70,7 +70,7 @@ fn killed_repl_recovers_on_next_start() -> anyhow::Result<()> {
     child.wait()?;
     drop(stdin);
 
-    let wal_len = std::fs::metadata(storage_engine_rs::storage::wal::log::wal_path(&db))?.len();
+    let wal_len = std::fs::metadata(ceiba::storage::wal::log::wal_path(&db))?.len();
     anyhow::ensure!(
         wal_len > 32,
         "wal should hold the operations, len {wal_len}"
@@ -153,7 +153,7 @@ fn killed_after_update_many_keeps_the_update() -> anyhow::Result<()> {
         &db,
         "create-model m\ninsert m { \"a\" : 1 }\ninsert m { \"a\" : 2 }\nexit\n",
     )?;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_storage-engine-rs"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ceiba-repl"))
         .arg(&db)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -328,7 +328,7 @@ fn spawn_until(
     std::process::ChildStdin,
     std::process::ChildStdout,
 )> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_storage-engine-rs"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ceiba-repl"))
         .arg(db)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -474,7 +474,7 @@ fn second_repl_reports_database_in_use() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("repl.db");
     let (mut first, stdin, _stdout) = spawn_until(&db, b"create-model m\n", "OK\n")?;
-    let mut second = Command::new(env!("CARGO_BIN_EXE_storage-engine-rs"))
+    let mut second = Command::new(env!("CARGO_BIN_EXE_ceiba-repl"))
         .arg(&db)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

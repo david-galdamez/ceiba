@@ -2,10 +2,10 @@
 //! from ADR 0012 and property tests of the logical laws.
 
 use anyhow::{Result, ensure};
+use ceiba::document::DocumentRef;
+use ceiba::query::filter::Filter;
+use ceiba::query::parse_json;
 use proptest::prelude::*;
-use storage_engine_rs::document::DocumentRef;
-use storage_engine_rs::query::filter::Filter;
-use storage_engine_rs::query::parse_json;
 
 /// Parses both texts and evaluates the filter against the document.
 fn eval(doc: &str, filter: &str) -> Result<bool> {

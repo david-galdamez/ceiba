@@ -13,13 +13,13 @@
 //! come from the model, not from the code under test.
 
 use anyhow::{Result, ensure};
+use ceiba::storage::pager::disk::{Pager, PagerOptions};
+use ceiba::storage::pager::error::PagerError;
+use ceiba::storage::pager::read::PageRead;
+use ceiba::storage::pager::snapshot::{DbSnapshot, ReadHandle};
+use ceiba::storage::pager::types::{PageId, PageSize};
+use ceiba::storage::wal::log::SyncMode;
 use proptest::prelude::*;
-use storage_engine_rs::storage::pager::disk::{Pager, PagerOptions};
-use storage_engine_rs::storage::pager::error::PagerError;
-use storage_engine_rs::storage::pager::read::PageRead;
-use storage_engine_rs::storage::pager::snapshot::{DbSnapshot, ReadHandle};
-use storage_engine_rs::storage::pager::types::{PageId, PageSize};
-use storage_engine_rs::storage::wal::log::SyncMode;
 
 const PS: usize = 512;
 

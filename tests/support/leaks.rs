@@ -3,8 +3,8 @@
 //! Included with `#[path = "support/leaks.rs"] mod leaks;`, next to
 //! `mod btree_check;`. Every binary that includes it must use all of it.
 
-use storage_engine_rs::storage::btree::{BTree, verify_file};
-use storage_engine_rs::storage::pager::disk::Pager;
+use ceiba::storage::btree::{BTree, verify_file};
+use ceiba::storage::pager::disk::Pager;
 
 use crate::btree_check::{Entries, check_tree};
 

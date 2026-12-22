@@ -459,3 +459,10 @@ below the WAL end, a checkpoint does not run. The explicit call returns
 then.
 
 A failed backfill or reset poisons the pager, as before.
+
+## Amendment 5 (2026-12-22): WAL magic
+
+The WAL magic is now `CEIBAWAL` (8 bytes, at offset 0). The rest of the header
+does not change. The text above keeps the old magic and is not edited. A WAL with
+the old magic is rejected with `BadMagic`. See
+[ADR 0020](0020-project-name.md).

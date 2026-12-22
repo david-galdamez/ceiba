@@ -6,9 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
-use storage_engine_rs::storage::pager::disk::{Pager, PagerOptions};
-use storage_engine_rs::storage::pager::types::PageSize;
-use storage_engine_rs::storage::wal::log::SyncMode;
+use ceiba::storage::pager::disk::{Pager, PagerOptions};
+use ceiba::storage::pager::types::PageSize;
+use ceiba::storage::wal::log::SyncMode;
 use tempfile::TempDir;
 
 pub const PAGE_SIZE: usize = 512;

@@ -2,11 +2,11 @@
 //! ADR 0012 and property tests of exclusion and key subsets.
 
 use anyhow::{Result, ensure};
+use ceiba::document::json::write_value;
+use ceiba::document::{DocumentBuilder, DocumentRef, ObjectRef, Value};
+use ceiba::query::projection::Projection;
+use ceiba::query::{MAX_PROJECTION_PATHS, QueryError, parse_json};
 use proptest::prelude::*;
-use storage_engine_rs::document::json::write_value;
-use storage_engine_rs::document::{DocumentBuilder, DocumentRef, ObjectRef, Value};
-use storage_engine_rs::query::projection::Projection;
-use storage_engine_rs::query::{MAX_PROJECTION_PATHS, QueryError, parse_json};
 
 #[path = "support/doc_model.rs"]
 mod doc_model;

@@ -7,16 +7,16 @@ mod db;
 use std::ops::{Bound, ControlFlow};
 
 use anyhow::{Result, ensure};
+use ceiba::catalog::{CatalogError, Database};
+use ceiba::document::{DocumentBuilder, DocumentRef, Uuid, json};
+use ceiba::query::exec::{FindOptions, count, find};
+use ceiba::query::filter::Filter;
+use ceiba::query::plan::{Plan, plan};
+use ceiba::query::projection::Projection;
+use ceiba::query::{QueryError, parse_json};
+use ceiba::storage::engine::{Direction, EngineCursor};
 use db::{new_pager, temp_db};
 use proptest::prelude::*;
-use storage_engine_rs::catalog::{CatalogError, Database};
-use storage_engine_rs::document::{DocumentBuilder, DocumentRef, Uuid, json};
-use storage_engine_rs::query::exec::{FindOptions, count, find};
-use storage_engine_rs::query::filter::Filter;
-use storage_engine_rs::query::plan::{Plan, plan};
-use storage_engine_rs::query::projection::Projection;
-use storage_engine_rs::query::{QueryError, parse_json};
-use storage_engine_rs::storage::engine::{Direction, EngineCursor};
 
 const fn id(n: u8) -> Uuid {
     Uuid::from_bytes([n; 16])

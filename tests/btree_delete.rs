@@ -43,19 +43,19 @@ use std::ops::Bound::{self, Excluded, Included, Unbounded};
 
 use anyhow::{Context, bail, ensure};
 use btree_check::{Entries, check_tree, leaf_chain};
+use ceiba::storage::btree::error::{BTreeError, Violation};
+use ceiba::storage::btree::internal::InternalNode;
+use ceiba::storage::btree::leaf::{LeafNode, LeafNodeMut};
+use ceiba::storage::btree::node::max_key_len;
+use ceiba::storage::btree::overflow::{overflow_capacity, read_value};
+use ceiba::storage::btree::{BTree, Direction, verify_tree};
+use ceiba::storage::pager::disk::Pager;
+use ceiba::storage::pager::types::PageId;
 use db::{new_pager, temp_db};
 use leaks::ensure_no_leaks;
 use lookup::{ensure_missing, ensure_value, get};
 use proptest::prelude::*;
 use shape::{blank, height, numbered_entries};
-use storage_engine_rs::storage::btree::error::{BTreeError, Violation};
-use storage_engine_rs::storage::btree::internal::InternalNode;
-use storage_engine_rs::storage::btree::leaf::{LeafNode, LeafNodeMut};
-use storage_engine_rs::storage::btree::node::max_key_len;
-use storage_engine_rs::storage::btree::overflow::{overflow_capacity, read_value};
-use storage_engine_rs::storage::btree::{BTree, Direction, verify_tree};
-use storage_engine_rs::storage::pager::disk::Pager;
-use storage_engine_rs::storage::pager::types::PageId;
 
 /// An owned bound, so a test can build it and lend it to `range`.
 type Bnd = Bound<Vec<u8>>;

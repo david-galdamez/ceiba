@@ -67,7 +67,7 @@ static LOOKUP_TABLE: [u32; 256] = fill_table();
 /// # Examples
 ///
 /// ```
-/// use storage_engine_rs::storage::pager::crc32::crc32;
+/// use ceiba::storage::pager::crc32::crc32;
 ///
 /// assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
 /// ```
@@ -87,7 +87,7 @@ pub fn crc32(input: &[u8]) -> u32 {
 /// # Examples
 ///
 /// ```
-/// use storage_engine_rs::storage::pager::crc32::Crc32;
+/// use ceiba::storage::pager::crc32::Crc32;
 ///
 /// let mut crc = Crc32::new();
 /// crc.update(b"1234");

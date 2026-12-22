@@ -1,24 +1,24 @@
-//! `se-server`: serves one database file over TCP (ADR 0017, ADR 0018).
+//! `ceiba-server`: serves one database file over TCP (ADR 0017, ADR 0018).
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
+use ceiba::catalog::{CatalogError, Database};
+use ceiba::server::{Server, ServerConfig};
+use ceiba::storage::pager::disk::PagerOptions;
+use ceiba::storage::pager::error::PagerError;
+use ceiba::storage::wal::log::wal_path;
 use clap::Parser;
-use storage_engine_rs::catalog::{CatalogError, Database};
-use storage_engine_rs::server::{Server, ServerConfig};
-use storage_engine_rs::storage::pager::disk::PagerOptions;
-use storage_engine_rs::storage::pager::error::PagerError;
-use storage_engine_rs::storage::wal::log::wal_path;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 /// Command line of the server.
 #[derive(Debug, Parser)]
-#[command(name = "se-server", version, about)]
+#[command(name = "ceiba-server", version, about)]
 struct Args {
     /// Database file; created when it does not exist.
-    #[arg(long, default_value = "se.db")]
+    #[arg(long, default_value = "ceiba.db")]
     db: PathBuf,
     /// Address to listen on. There is no authentication or TLS.
     #[arg(long, default_value = "127.0.0.1:7878")]

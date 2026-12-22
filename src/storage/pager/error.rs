@@ -38,7 +38,7 @@ pub enum PageError {
     /// Page 0 does not start with the database magic number, so the file is not
     /// a database of this engine (or its first page is destroyed). Field `found`
     /// holds the 8 bytes read instead of the magic.
-    #[error("Bad magic: expected \"STENGDB\\0\", found {found:02x?}")]
+    #[error("Bad magic: expected \"CEIBADB\\0\", found {found:02x?}")]
     BadMagic { found: [u8; 8] },
 
     /// The file was written with a format version this build cannot read.

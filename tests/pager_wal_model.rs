@@ -13,10 +13,10 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use ceiba::storage::pager::disk::{Pager, PagerOptions};
+use ceiba::storage::pager::types::{PageId, PageSize};
 use proptest::prelude::*;
 use proptest::sample::Index;
-use storage_engine_rs::storage::pager::disk::{Pager, PagerOptions};
-use storage_engine_rs::storage::pager::types::{PageId, PageSize};
 
 const PS: usize = 512;
 
@@ -93,7 +93,7 @@ fn run(capacity: usize, ops: &[Op]) -> Result<()> {
                 let id = pager.atomic(|p| {
                     let id = p.allocate_page()?;
                     p.write_page(id, &mut page)?;
-                    Ok::<_, storage_engine_rs::storage::pager::error::PagerError>(id)
+                    Ok::<_, ceiba::storage::pager::error::PagerError>(id)
                 })?;
                 model.insert(id, page);
             }

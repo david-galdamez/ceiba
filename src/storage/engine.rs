@@ -116,7 +116,7 @@ pub trait StorageEngine {
     ///
     /// ```compile_fail,E0502
     /// # use std::ops::Bound;
-    /// # use storage_engine_rs::storage::engine::{Direction, EngineCursor, StorageEngine};
+    /// # use ceiba::storage::engine::{Direction, EngineCursor, StorageEngine};
     /// fn demo<E: StorageEngine>(engine: &mut E, tree: E::Tree) -> Result<(), E::Error> {
     ///     let mut cursor =
     ///         engine.scan(tree, Bound::Unbounded, Bound::Unbounded, Direction::Forward)?;
@@ -130,7 +130,7 @@ pub trait StorageEngine {
     ///
     /// ```compile_fail,E0499
     /// # use std::ops::Bound;
-    /// # use storage_engine_rs::storage::engine::{Direction, EngineCursor, StorageEngine};
+    /// # use ceiba::storage::engine::{Direction, EngineCursor, StorageEngine};
     /// fn demo<E: StorageEngine>(engine: &E, tree: E::Tree) -> Result<(), E::Error> {
     ///     let mut cursor =
     ///         engine.scan(tree, Bound::Unbounded, Bound::Unbounded, Direction::Forward)?;
@@ -145,7 +145,7 @@ pub trait StorageEngine {
     ///
     /// ```
     /// # use std::ops::Bound;
-    /// # use storage_engine_rs::storage::engine::{Direction, EngineCursor, StorageEngine};
+    /// # use ceiba::storage::engine::{Direction, EngineCursor, StorageEngine};
     /// fn total_len<E: StorageEngine>(engine: &E, tree: E::Tree) -> Result<usize, E::Error> {
     ///     let mut cursor =
     ///         engine.scan(tree, Bound::Unbounded, Bound::Unbounded, Direction::Forward)?;

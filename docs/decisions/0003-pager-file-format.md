@@ -308,3 +308,10 @@ reserved-bytes rule of amendment e no longer covers bytes 8..16 of the common
 header. ADR 0006 also closes the gap of amendment d and the crash items of the
 Consequences: allocation, freeing and file growth become part of one logged
 operation, and the file length changes only after the log is durable.
+
+## Amendment (2026-12-22): database magic
+
+The database magic is now `CEIBADB\0` (8 bytes, ASCII `CEIBADB` followed by a
+zero byte), at the same offset. It is frozen with the file format. The text above
+keeps the old magic and is not edited. A file with the old magic is rejected with
+`BadMagic`. See [ADR 0020](0020-project-name.md).

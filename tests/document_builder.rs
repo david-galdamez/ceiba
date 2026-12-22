@@ -4,10 +4,10 @@
 use std::collections::BTreeMap;
 
 use anyhow::ensure;
-use proptest::prelude::*;
-use storage_engine_rs::document::{
+use ceiba::document::{
     DocumentBuilder, DocumentError, DocumentRef, MAX_DEPTH, MAX_DOCUMENT_SIZE, Value,
 };
+use proptest::prelude::*;
 
 #[path = "support/doc_model.rs"]
 mod doc_model;

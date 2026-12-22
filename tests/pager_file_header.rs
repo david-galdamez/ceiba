@@ -17,14 +17,12 @@
 //! - Random bytes never make `decode` panic.
 
 use anyhow::{Context, ensure};
+use ceiba::storage::pager::codec::{write_bytes, write_u8, write_u16, write_u32};
+use ceiba::storage::pager::error::PageError;
+use ceiba::storage::pager::file_header::{FILE_HEADER_END, FORMAT_VERSION, FileHeader, MAGIC};
+use ceiba::storage::pager::page::{PageType, page_lsn, page_type, set_page_lsn};
+use ceiba::storage::pager::types::{PageId, PageSize};
 use proptest::prelude::*;
-use storage_engine_rs::storage::pager::codec::{write_bytes, write_u8, write_u16, write_u32};
-use storage_engine_rs::storage::pager::error::PageError;
-use storage_engine_rs::storage::pager::file_header::{
-    FILE_HEADER_END, FORMAT_VERSION, FileHeader, MAGIC,
-};
-use storage_engine_rs::storage::pager::page::{PageType, page_lsn, page_type, set_page_lsn};
-use storage_engine_rs::storage::pager::types::{PageId, PageSize};
 
 // Field offsets, written here independently of the implementation.
 const OFF_PAGE_TYPE: usize = 4;
@@ -89,7 +87,7 @@ fn page_with_counts(page_count: u32, head: u32, count: u32) -> anyhow::Result<Ve
 
 #[test]
 fn constants_match_adr() {
-    assert_eq!(&MAGIC, b"STENGDB\0");
+    assert_eq!(&MAGIC, b"CEIBADB\0");
     assert_eq!(FORMAT_VERSION, 2);
     assert_eq!(FILE_HEADER_END, 48);
 }
@@ -125,7 +123,7 @@ fn encode_writes_every_field_at_its_offset() -> anyhow::Result<()> {
     expect(OFF_PAGE_TYPE, &[1])?; // FileHeader
     expect(5, &[0, 0, 0])?; // reserved
     expect(8, &[0; 8])?; // LSN
-    expect(OFF_MAGIC, b"STENGDB\0")?;
+    expect(OFF_MAGIC, b"CEIBADB\0")?;
     expect(OFF_VERSION, &[0x02, 0x00])?;
     expect(OFF_RESERVED, &[0x00, 0x00])?;
     expect(OFF_PAGE_SIZE, &[0x00, 0x10, 0x00, 0x00])?; // 4096
@@ -286,8 +284,8 @@ fn decode_ignores_checksum_lsn_and_reserved_bytes() -> anyhow::Result<()> {
 fn bad_magic_reports_bytes_found() -> anyhow::Result<()> {
     let cases: [[u8; 8]; 4] = [
         [0; 8],        // zero-filled file
-        *b"STENGDBX",  // last byte differs
-        *b"stengdb\0", // wrong case
+        *b"CEIBADBX",  // last byte differs
+        *b"ceibadb\0", // wrong case
         *b"SQLite f",  // another database's file
     ];
     for found in cases {

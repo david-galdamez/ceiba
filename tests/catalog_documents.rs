@@ -9,11 +9,11 @@ use std::collections::btree_map::Entry;
 use std::ops::Bound;
 
 use anyhow::{Context, ensure};
+use ceiba::catalog::{CatalogError, Database};
+use ceiba::document::{DocumentBuilder, DocumentRef, Uuid, Value, json};
+use ceiba::storage::engine::{Direction, EngineCursor};
 use db::{new_pager, temp_db};
 use proptest::prelude::*;
-use storage_engine_rs::catalog::{CatalogError, Database};
-use storage_engine_rs::document::{DocumentBuilder, DocumentRef, Uuid, Value, json};
-use storage_engine_rs::storage::engine::{Direction, EngineCursor};
 
 fn new_db(path: &std::path::Path) -> anyhow::Result<Database> {
     Ok(Database::from_pager(new_pager(path)?)?)
