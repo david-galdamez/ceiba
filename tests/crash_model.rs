@@ -14,8 +14,8 @@
 //! operations, in order, as one step. An aborted transaction adds no record and
 //! changes nothing: the run checks that the WAL end, the page count, the free
 //! page count and the pool `write_backs` are the same after the abort (the
-//! `write_backs` check only runs with the default pool, where no frame is
-//! evicted; a small pool may write back committed frames to read other pages).
+//! WAL is the write-back store, so with every pool capacity only a checkpoint
+//! writes pages, ADR 0019).
 //! Operations inside a transaction are resolved against the transaction's own
 //! view, so a delete can target a tree created earlier in the same transaction.
 //! Records, `R` and every crash state below are per record, so a record that is
@@ -39,11 +39,14 @@
 //!
 //! # Reachable states
 //!
-//! An epoch runs from one checkpoint to the next. A commit appends the record,
-//! fsyncs the WAL, writes the images in ascending page id, and sets the file
-//! length (with the write-back pool the images reach the file later, on
-//! eviction or at the checkpoint; the crash states below are the ones that
-//! leaves). The database is fsynced only at a checkpoint (the tests run with
+//! An epoch runs from one checkpoint to the next. A commit appends the record
+//! and fsyncs the WAL, and nothing else touches the files: the WAL is the
+//! write-back store (ADR 0019), so whatever the pool capacity (0, 1, 3 or the
+//! default; the capacity is generated), the database file stays at the epoch
+//! base until the checkpoint backfills it. The states below are a superset of
+//! what that leaves: every state the checkpoint backfill can leave when it
+//! crashes (sets the length, writes the newest images in no fixed order),
+//! plus the older write orders. The database is fsynced only at a checkpoint (the tests run with
 //! `SyncMode::Off` and a threshold of `u64::MAX`, which keeps the write order
 //! but not the fsyncs). So a crash inside epoch `e` leaves:
 //!
@@ -409,8 +412,8 @@ struct State {
     roots: Vec<PageId>,
     /// `wal().end()`.
     wal_end: u64,
-    /// The database file as it lies on disk at this moment (write-back and
-    /// eviction may have put some pages of the epoch there and not others).
+    /// The database file as it lies on disk at this moment. It is the epoch
+    /// base: only a checkpoint writes the file, whatever the pool capacity.
     db: Vec<u8>,
 }
 
@@ -508,7 +511,6 @@ fn run_txn(
     trees: &mut Vec<BTree>,
     acts: &[Act],
     commit: bool,
-    frames: usize,
 ) -> Result<()> {
     let before = mark(pager)?;
     let saved = trees.clone();
@@ -537,12 +539,10 @@ fn run_txn(
             after.free_pages == before.free_pages,
             "abort changed the free count"
         );
-        if frames >= DEFAULT_FRAMES {
-            ensure!(
-                after.write_backs == before.write_backs,
-                "abort wrote pages back"
-            );
-        }
+        ensure!(
+            after.write_backs == before.write_backs,
+            "abort wrote pages back"
+        );
         verify_file(pager, trees)?;
     }
     Ok(())
@@ -550,7 +550,7 @@ fn run_txn(
 
 /// Reads the WAL while the pager is alive, checkpoints, then reads the
 /// database and stores the epoch. The pool is write-back, so the database only
-/// holds `D_n` once the checkpoint wrote the dirty frames back.
+/// holds `D_n` once the checkpoint copied the WAL images into it.
 fn close_epoch(
     run: &mut Run,
     pager: &mut Pager,
@@ -573,8 +573,11 @@ fn close_epoch(
 
 /// Buffer pool frames of the default pager.
 const DEFAULT_FRAMES: usize = 1024;
-/// Frames of the small pool: committed dirty frames are evicted mid-epoch.
+/// Frames of the small pool: committed frames are evicted mid-epoch.
 const SMALL_FRAMES: usize = 3;
+/// Pool capacities the tests run with: no cache, one frame, a small pool and
+/// the default.
+const CAPACITIES: [usize; 4] = [0, 1, SMALL_FRAMES, DEFAULT_FRAMES];
 
 /// Runs the acts on a fresh database (T1 created and checkpointed first) with
 /// a pool of `frames` frames, and keeps the files of every epoch.
@@ -615,7 +618,7 @@ fn run(acts: &[Act], frames: usize) -> Result<Run> {
         }
         let before = pager.wal().end();
         if let Act::Txn { acts, commit } = act {
-            run_txn(&mut run, &mut pager, &mut trees, acts, *commit, frames)?;
+            run_txn(&mut run, &mut pager, &mut trees, acts, *commit)?;
         } else if let Some(tree) = apply(&mut pager, &mut trees, act)? {
             let height = verify_tree(&pager, tree)?.height;
             run.max_height = run.max_height.max(height);
@@ -1010,9 +1013,9 @@ fn check_contents(pager: &Pager, state: &State, models: &[Model]) -> Result<()> 
     Ok(())
 }
 
-fn run_case(ops: &[Op], crashes: &[Crash]) -> Result<()> {
+fn run_case(ops: &[Op], crashes: &[Crash], frames: usize) -> Result<()> {
     let acts = resolve_ops(ops);
-    let run = run(&acts, DEFAULT_FRAMES)?;
+    let run = run(&acts, frames)?;
     let views = views(&run)?;
     let dir = tempfile::tempdir()?;
     for crash in crashes {
@@ -1036,17 +1039,23 @@ proptest! {
     fn prop_crash_recovers_the_model(
         ops in prop::collection::vec(op(), 1..150),
         crashes in prop::collection::vec(crash(), 1..=3),
+        frames in prop::sample::select(CAPACITIES.to_vec()),
     ) {
-        run_case(&ops, &crashes).map_err(|e| TestCaseError::fail(format!("{e:#}")))?;
+        run_case(&ops, &crashes, frames)
+            .map_err(|e| TestCaseError::fail(format!("{e:#}")))?;
     }
 }
 
-/// Crashes with a small pool: the database is the real file the live pager
-/// had after `k` records, with the WAL cut at the end of record `k` or inside
+/// Crashes with a small or absent pool: the database is the real file the live
+/// pager had after `k` records (the epoch base: eviction never writes), with the WAL cut at the end of record `k` or inside
 /// record `k + 1`. `picks` are (epoch, k, optional byte inside the next record).
-fn run_snapshot_case(ops: &[Op], picks: &[(Index, Index, Option<Index>)]) -> Result<()> {
+fn run_snapshot_case(
+    ops: &[Op],
+    picks: &[(Index, Index, Option<Index>)],
+    frames: usize,
+) -> Result<()> {
     let acts = resolve_ops(ops);
-    let run = run(&acts, SMALL_FRAMES)?;
+    let run = run(&acts, frames)?;
     let views = views(&run)?;
     let dir = tempfile::tempdir()?;
     for (epoch, k, byte) in picks {
@@ -1087,8 +1096,10 @@ proptest! {
             (any::<Index>(), any::<Index>(), prop::option::of(any::<Index>())),
             1..=4,
         ),
+        frames in prop::sample::select(vec![0, 1, SMALL_FRAMES]),
     ) {
-        run_snapshot_case(&ops, &picks).map_err(|e| TestCaseError::fail(format!("{e:#}")))?;
+        run_snapshot_case(&ops, &picks, frames)
+            .map_err(|e| TestCaseError::fail(format!("{e:#}")))?;
     }
 }
 
@@ -1224,39 +1235,38 @@ fn fixed_sequence_crashes_at_every_record() -> Result<()> {
     Ok(())
 }
 
-/// Same fixed sequence with a 3-frame pool: crash at every record boundary
-/// with the real file, and check that some of those files hold a mix (neither
-/// the base nor `D_k`), so the test cannot be vacuous.
+/// Same fixed sequence with pools of 0, 1 and 3 frames: crash at every record
+/// boundary with the real file, and check that the file the live pager had is
+/// the epoch base every time (eviction and capacity 0 never write the
+/// database, ADR 0019), so the test cannot be vacuous.
 #[test]
 fn fixed_sequence_small_pool_crashes_on_real_files() -> Result<()> {
     let acts = fixed_acts()?;
-    let run = run(&acts, SMALL_FRAMES)?;
-    let views = views(&run)?;
     let dir = tempfile::tempdir()?;
-    let mut mixed = 0usize;
-    for (e, view) in views.iter().enumerate() {
-        for k in 0..=view.n() {
-            let snap = &view.state(k)?.db;
-            let d_k = db_at(
-                &view.epoch.base,
-                &view.records,
-                k,
-                view.state(k)?.page_count,
-            )?;
-            if k > 0 && *snap != view.epoch.base && *snap != d_k {
-                mixed = mixed.saturating_add(1);
+    for frames in [0, 1, SMALL_FRAMES] {
+        let run = run(&acts, frames)?;
+        let views = views(&run)?;
+        let mut records = 0usize;
+        for (e, view) in views.iter().enumerate() {
+            for k in 0..=view.n() {
+                let snap = &view.state(k)?.db;
+                ensure!(
+                    *snap == view.epoch.base,
+                    "frames {frames}, epoch {e}, record {k}: the file changed before the checkpoint"
+                );
+                records = records.saturating_add(k.min(1));
+                let spec = Spec {
+                    cut: view.end(k)?,
+                    fill: Fill::Snapshot(k),
+                    tear: None,
+                    grow: false,
+                    stale: false,
+                };
+                check_crash(dir.path(), &acts, view, &spec)
+                    .with_context(|| format!("frames {frames}, epoch {e}, record {k}, {spec:?}"))?;
             }
-            let spec = Spec {
-                cut: view.end(k)?,
-                fill: Fill::Snapshot(k),
-                tear: None,
-                grow: false,
-                stale: false,
-            };
-            check_crash(dir.path(), &acts, view, &spec)
-                .with_context(|| format!("epoch {e}, record {k}, {spec:?}"))?;
         }
+        ensure!(records > 0, "frames {frames}: no records were committed");
     }
-    ensure!(mixed > 0, "no snapshot mixed evicted and unevicted pages");
     Ok(())
 }

@@ -498,6 +498,7 @@ fn allocate_returns_consecutive_ids_and_grows_the_file() -> anyhow::Result<()> {
         );
         let total = expected.checked_add(1).context("overflow")?;
         ensure!(pager.page_count() == total, "page_count after {expected}");
+        pager.checkpoint()?; // the file grows at a checkpoint only (ADR 0019)
         ensure!(
             file_len(&path)? == u64::from(total).checked_mul(512).context("overflow")?,
             "file length after allocating page {expected}"
@@ -641,6 +642,7 @@ fn writes_do_not_change_page_count_or_file_length() -> anyhow::Result<()> {
     let mut pager = create_with_pages(&path, 512, 2)?;
     pager.write_page(PageId::new(2), &mut page_with(512, 9)?)?;
     ensure!(pager.page_count() == 3, "page_count changed");
+    pager.checkpoint()?; // the file is written at a checkpoint only (ADR 0019)
     ensure!(file_len(&path)? == 1536, "file length changed");
     Ok(())
 }
@@ -682,6 +684,9 @@ fn reading_a_corrupted_page_reports_its_id() -> anyhow::Result<()> {
     let mut pager = create_with_pages(&path, 512, 2)?;
     pager.set_pool_capacity(0)?; // a cached page would hide the corruption
     pager.write_page(PageId::new(2), &mut page_with(512, 7)?)?;
+    // The committed image is also in the WAL, and a read prefers it (ADR 0019).
+    // Checkpoint so the read goes to the file that is about to be corrupted.
+    pager.checkpoint()?;
     flip_byte(&path, 1324)?; // byte 300 of page 2
     let mut buf = vec![0u8; 512];
     let err = pager
@@ -740,6 +745,7 @@ fn pages_past_the_end_are_out_of_bounds() -> anyhow::Result<()> {
             "read {raw}: got {read:?}"
         );
     }
+    pager.checkpoint()?; // the file is written at a checkpoint only (ADR 0019)
     ensure!(
         file_len(&path)? == 1536,
         "an out-of-bounds write grew the file"

@@ -190,6 +190,23 @@ fn encode_into<'a>(
     Ok(())
 }
 
+/// Byte offset in the WAL file of image number `index` of a record.
+///
+/// The record starts at `record_offset`. The offset points at the image bytes,
+/// after the 4-byte page id that precedes them:
+/// `record_offset + 24 + index * (4 + page_size) + 4`.
+///
+/// Returns `None` if the offset overflows a `u64`. It does not check `index`
+/// against the record's image count.
+#[must_use]
+pub fn image_offset(record_offset: u64, index: usize, page_size: PageSize) -> Option<u64> {
+    let stride = page_size.as_usize().checked_add(4)?;
+    let within = RECORD_HEADER_SIZE
+        .checked_add(index.checked_mul(stride)?)?
+        .checked_add(4)?;
+    record_offset.checked_add(u64::try_from(within).ok()?)
+}
+
 /// A valid record, borrowed from the WAL bytes.
 #[derive(Debug, Clone, Copy)]
 pub struct RecordRef<'a> {
@@ -592,6 +609,25 @@ mod tests {
         ensure!(matches!(err, Err(WalError::ImageLength { .. })) && out.is_empty());
         let err = encode_record(&mut out, 32, page_size()?, std::iter::empty());
         ensure!(matches!(err, Err(WalError::EmptyRecord)));
+        Ok(())
+    }
+
+    #[test]
+    fn image_offset_points_at_each_image() -> Result<()> {
+        let images = vec![image(1, 40)?, image(2, 40)?, image(3, 40)?];
+        let mut file = header_bytes(0)?;
+        append(&mut file, 0, &[image(9, 0)?])?; // a first record shifts the offsets
+        let record_offset = file.len();
+        append(&mut file, 40, &images)?;
+        for (i, img) in images.iter().enumerate() {
+            let off =
+                image_offset(u64::try_from(record_offset)?, i, page_size()?).context("offset")?;
+            let off = usize::try_from(off)?;
+            ensure!(file.get(off..off + PS) == Some(img.as_slice()));
+            // The 4 bytes before the image are its page id (1-based in `append`).
+            ensure!(file.get(off - 4..off) == Some(&u32::try_from(i + 1)?.to_le_bytes()[..]));
+        }
+        ensure!(image_offset(u64::MAX, 0, page_size()?).is_none());
         Ok(())
     }
 }

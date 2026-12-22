@@ -17,6 +17,7 @@ use crate::storage::btree::node::max_key_len;
 use crate::storage::btree::overflow::read_value;
 use crate::storage::engine::Direction;
 use crate::storage::pager::disk::Pager;
+use crate::storage::pager::read::PageRead;
 
 /// Returns whether another entry of `tree` has the same field prefix as `key`
 /// (`key` without its trailing `_id`) but a different `_id`: the unique probe
@@ -27,7 +28,7 @@ use crate::storage::pager::disk::Pager;
 ///
 /// [`CatalogError::CorruptCatalog`] if `key` is shorter than an `_id`, or a
 /// tree error.
-pub fn has_duplicate(pager: &Pager, tree: BTree, key: &[u8]) -> Result<bool, CatalogError> {
+pub fn has_duplicate(pager: &dyn PageRead, tree: BTree, key: &[u8]) -> Result<bool, CatalogError> {
     let prefix = key
         .len()
         .checked_sub(ID_LEN)
@@ -181,7 +182,7 @@ pub fn backfill(
 /// [`CatalogError::CorruptCatalog`] for a mismatch, or a tree or document
 /// error.
 pub fn verify_indexes(
-    pager: &Pager,
+    pager: &dyn PageRead,
     model: BTree,
     descriptor: &Descriptor<'_>,
 ) -> Result<(), CatalogError> {

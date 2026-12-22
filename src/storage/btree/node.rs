@@ -30,9 +30,9 @@
 use std::cmp::Ordering;
 
 use crate::storage::btree::error::NodeError;
+use crate::storage::pager::read::PageRead;
 use crate::storage::pager::{
     codec::{read_u8, read_u16, read_u32, slice, write_bytes, write_u8, write_u16, write_u32},
-    disk::Pager,
     error::PageError,
     slotted::{SLOT_SIZE, SLOTTED_HEADER_SIZE},
     types::{PageId, PageSize},
@@ -260,7 +260,7 @@ pub(crate) fn internal_cell_key(cell: &[u8]) -> Result<&[u8], NodeError> {
 
 /// Allocates a zeroed buffer of one page, owned by the caller (ADR 0005,
 /// option 7, until the buffer pool exists).
-pub(crate) fn page_buffer(pager: &Pager) -> Vec<u8> {
+pub(crate) fn page_buffer(pager: &dyn PageRead) -> Vec<u8> {
     vec![0u8; pager.page_size().as_usize()]
 }
 

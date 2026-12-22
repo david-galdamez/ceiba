@@ -156,6 +156,27 @@ impl Wal {
         Ok(())
     }
 
+    /// Reads `buf.len()` bytes at `offset` of the WAL file. Used to read a
+    /// committed page image through the WAL index (ADR 0019).
+    ///
+    /// # Errors
+    ///
+    /// [`WalError::Io`] if the read fails or reaches the end of the file.
+    pub fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<(), WalError> {
+        self.file.read_exact_at(buf, offset)?;
+        Ok(())
+    }
+
+    /// Duplicates the WAL file descriptor (`try_clone`), so another owner can
+    /// read images by position while the writer appends (ADR 0019).
+    ///
+    /// # Errors
+    ///
+    /// [`WalError::Io`] if the descriptor cannot be duplicated.
+    pub fn try_clone_file(&self) -> Result<File, WalError> {
+        Ok(self.file.try_clone()?)
+    }
+
     /// Replaces `buf` with the whole file (header included), for `LogReader`.
     ///
     /// # Errors

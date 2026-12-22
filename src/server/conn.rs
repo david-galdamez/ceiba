@@ -18,11 +18,11 @@ use tokio::time::timeout;
 use tracing::{debug, trace};
 
 use super::config::ServerConfig;
-use super::dispatch::{self, Outcome, Route};
+use super::dispatch::{self, Outcome, ReadTxnRoute, Route};
 use super::session::{Session, StatementError, StreamTask};
 use crate::protocol::{
     BodyWriter, ErrorCode, FrameHeader, HEADER_LEN, MAX_FRAME_BODY, MalformedReason, ProtocolError,
-    Request, Response, TxnState, opcode,
+    Request, Response, TxnState, classify_pager, opcode,
 };
 
 /// The only protocol version this server speaks.
@@ -126,7 +126,7 @@ impl Conn<'_> {
                 return self.refuse_shutting_down(0, session.is_poisoned()).await;
             }
             let mut probe = [0u8; 1];
-            let idle = if session.in_transaction() {
+            let idle = if session.holds_transaction() {
                 Some(self.config.idle_txn_timeout)
             } else {
                 None
@@ -145,15 +145,16 @@ impl Conn<'_> {
                 } => ready,
             };
             // An I/O error or EOF here is for the real read below to report.
-            let header = if session.in_transaction() {
+            let header = if session.holds_transaction() {
                 if ready.is_none() {
                     // Nothing was read, so the stream is still on a frame
-                    // boundary. The session is `Lost` now and holds no lock.
+                    // boundary. The session is `Lost` now and holds no lock or
+                    // snapshot.
                     session.expire().await;
                     continue;
                 }
-                // The client holds the lock, so even a header that stalls
-                // halfway gets a deadline.
+                // The client holds the lock or a snapshot, so even a header
+                // that stalls halfway gets a deadline.
                 match timeout(self.config.frame_timeout, self.read_header()).await {
                     Ok(result) => result?,
                     Err(_) => return Err(ConnError::Timeout("frame header")),
@@ -256,10 +257,12 @@ impl Conn<'_> {
         // The request borrows the read buffer, so only its route is kept: a
         // statement decodes the frame again on the blocking thread.
         let route = dispatch::route(&request);
+        let read_route = dispatch::read_txn_route(&request);
         let (begin, abort) = (
             matches!(request, Request::Begin),
             matches!(request, Request::Abort),
         );
+        let begin_read = matches!(request, Request::BeginRead);
         if session.is_lost() {
             // Sticky until the client acknowledges with `Abort` (ADR 0017).
             if abort {
@@ -275,6 +278,12 @@ impl Conn<'_> {
                 )
                 .await;
         }
+        if session.in_read_txn() && read_route != ReadTxnRoute::Other {
+            return self.read_txn_request(header, read_route, session).await;
+        }
+        if begin_read {
+            return self.begin_read(id, session).await;
+        }
         match route {
             Route::Ping => self.send(id, &Response::Pong).await,
             Route::Streaming => self.stream(header, session).await,
@@ -286,6 +295,94 @@ impl Conn<'_> {
             }
             Route::Statement | Route::Transaction => self.statement(header, session).await,
             Route::Unexpected => {
+                self.send_error(id, ErrorCode::Internal, "unexpected request")
+                    .await
+            }
+        }
+    }
+
+    /// `BeginRead` from a session that holds no read-only transaction: takes
+    /// the snapshot, with no database lock. A transaction of the other kind
+    /// is already open: `TransactionInProgress`, as `Begin` answers.
+    async fn begin_read(&mut self, id: u32, session: &mut Session) -> Result<(), ConnError> {
+        if session.in_transaction() {
+            return self
+                .send_error(
+                    id,
+                    ErrorCode::TransactionInProgress,
+                    "a transaction is already open",
+                )
+                .await;
+        }
+        match session.begin_read().await {
+            Ok(Ok(())) => {
+                self.txn_state = session.txn_state();
+                self.send(id, &Response::Ok).await
+            }
+            Ok(Err(e)) => {
+                let code = classify_pager(&e);
+                self.send_error(id, code, &e.to_string()).await?;
+                if code == ErrorCode::Poisoned {
+                    return Self::stop_poisoned(session);
+                }
+                Ok(())
+            }
+            Err(e) => self.statement_failed(id, e).await,
+        }
+    }
+
+    /// A request inside a read-only transaction (ADR 0019). `Commit` and
+    /// `Abort` drop the snapshot. A snapshot past `max_snapshot_age` is
+    /// dropped and the request is answered `SnapshotTooOld`, and the
+    /// transaction is lost until `Abort`. Writes are refused, reads and
+    /// streams use the held snapshot, and `Checkpoint` runs as from any
+    /// connection (it gets `CheckpointBusy`, because this snapshot pins the
+    /// WAL).
+    async fn read_txn_request(
+        &mut self,
+        header: &FrameHeader,
+        route: ReadTxnRoute,
+        session: &mut Session,
+    ) -> Result<(), ConnError> {
+        let id = header.request_id;
+        if route == ReadTxnRoute::End {
+            session.end_read();
+            self.txn_state = TxnState::None;
+            return self.send(id, &Response::Ok).await;
+        }
+        if session.read_expired() {
+            session.expire_read();
+            self.txn_state = session.txn_state();
+            return self
+                .send_error(
+                    id,
+                    ErrorCode::SnapshotTooOld,
+                    "the snapshot of the read-only transaction is too old: send Abort",
+                )
+                .await;
+        }
+        match route {
+            ReadTxnRoute::Nested => {
+                self.send_error(
+                    id,
+                    ErrorCode::TransactionInProgress,
+                    "a transaction is already open",
+                )
+                .await
+            }
+            ReadTxnRoute::Write => {
+                self.send_error(
+                    id,
+                    ErrorCode::ReadOnlyTransaction,
+                    "the transaction is read-only",
+                )
+                .await
+            }
+            ReadTxnRoute::Snapshot if is_stream(header.opcode) => {
+                self.stream(header, session).await
+            }
+            ReadTxnRoute::Snapshot | ReadTxnRoute::Writer => self.statement(header, session).await,
+            ReadTxnRoute::End | ReadTxnRoute::Other => {
                 self.send_error(id, ErrorCode::Internal, "unexpected request")
                     .await
             }
@@ -516,6 +613,14 @@ impl Conn<'_> {
         debug!(%error, "rejecting frame");
         self.reject(request_id, code, message).await
     }
+}
+
+/// Whether `op` is a request that streams batches.
+const fn is_stream(op: u8) -> bool {
+    matches!(
+        op,
+        opcode::FIND | opcode::AGGREGATE | opcode::LIST_MODELS | opcode::LIST_INDEXES
+    )
 }
 
 /// Completes when the stop state is (or already was) true, or when the server

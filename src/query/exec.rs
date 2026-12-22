@@ -1,7 +1,7 @@
 //! Push executor for `find`, `count`, `delete_many`, `update_many` and
 //! `update_one`.
 //!
-//! `find` and `count` (ADR 0012, section 5) run inside `Database::read_model`,
+//! `find` and `count` (ADR 0012, section 5) run inside `ReadView::read_model`,
 //! and the write loop (ADR 0013) inside `Database::write_model`. Both plan with
 //! the secondary indexes of the model (ADR 0014, decisions 8 to 10) and execute
 //! an `IndexScan`: the index cursor yields entries `enc(fields) ++ _id`, and
@@ -21,13 +21,14 @@ use super::projection::Projection;
 use super::update::Update;
 use crate::catalog::database::{ModelRef, check_document};
 use crate::catalog::indexing::maintain;
-use crate::catalog::{CatalogError, Database};
+use crate::catalog::{CatalogError, Database, ReadSource};
 use crate::document::{DocumentRef, Uuid};
 use crate::index::spec::{ID_LEN, IndexRef};
 use crate::storage::btree::BTree;
 use crate::storage::btree::overflow::read_value;
 use crate::storage::engine::{Direction, EngineCursor};
 use crate::storage::pager::disk::Pager;
+use crate::storage::pager::read::PageRead;
 
 /// Options of [`find`].
 #[derive(Debug, Clone, Copy)]
@@ -194,7 +195,7 @@ fn index_key_id(key: &[u8]) -> Result<[u8; ID_LEN], CatalogError> {
 
 /// Opens the tree of the planned index `name`.
 pub(super) fn index_tree(
-    pager: &Pager,
+    pager: &dyn PageRead,
     model: &ModelRef<'_>,
     name: &str,
 ) -> Result<BTree, QueryError> {
@@ -208,7 +209,7 @@ pub(super) fn index_tree(
 
 /// Reads the document of an index entry into `buf` (cleared first).
 pub(super) fn load_indexed(
-    pager: &Pager,
+    pager: &dyn PageRead,
     model: &ModelRef<'_>,
     index_key: &[u8],
     buf: &mut Vec<u8>,
@@ -225,7 +226,7 @@ pub(super) fn load_indexed(
 /// order, until it breaks. The index cursor and the document lookups both
 /// borrow the pager, so no re-seek is needed.
 pub(super) fn read_scan(
-    pager: &Pager,
+    pager: &dyn PageRead,
     model: ModelRef<'_>,
     plan: Plan<'_>,
     direction: Direction,
@@ -280,7 +281,7 @@ pub(super) fn read_scan(
 /// `Catalog` (for example `ModelNotFound`), `Engine` or `Document` (a corrupt
 /// document), or any error returned by `f`.
 pub fn find(
-    db: &Database,
+    db: &impl ReadSource,
     model: &str,
     filter: &Filter<'_>,
     options: FindOptions<'_>,
@@ -316,11 +317,12 @@ pub fn find(
     };
 
     // The model is still looked up so a missing model is an error.
+    let view = db.read_view()?;
     if options.limit == Some(0) {
-        db.scan(model, Bound::Unbounded, Bound::Unbounded, options.direction)?;
+        view.scan(model, Bound::Unbounded, Bound::Unbounded, options.direction)?;
         return Ok(0);
     }
-    db.read_model(model, |pager, m| {
+    view.read_model(model, |pager, m| {
         let mut keys = IndexKeys::new();
         let plan = choose(filter, &m, None, &mut keys);
         read_scan(pager, m, plan, options.direction, &mut buf, &mut visit)
@@ -334,12 +336,12 @@ pub fn find(
 /// # Errors
 /// `Catalog` (for example `ModelNotFound`) or `Engine`.
 pub fn explain<R>(
-    db: &Database,
+    db: &impl ReadSource,
     model: &str,
     filter: &Filter<'_>,
     f: impl FnOnce(&Plan<'_>) -> R,
 ) -> Result<R, QueryError> {
-    db.read_model(model, |_, m| {
+    db.read_view()?.read_model(model, |_, m| {
         let mut keys = IndexKeys::new();
         Ok(f(&choose(filter, &m, None, &mut keys)))
     })
@@ -352,13 +354,13 @@ pub fn explain<R>(
 ///
 /// # Errors
 /// As [`find`].
-pub fn count(db: &Database, model: &str, filter: &Filter<'_>) -> Result<u64, QueryError> {
+pub fn count(db: &impl ReadSource, model: &str, filter: &Filter<'_>) -> Result<u64, QueryError> {
     if !filter.root().is_empty() {
         return find(db, model, filter, FindOptions::default(), |_| {
             Ok(ControlFlow::Continue(()))
         });
     }
-    let mut cursor = db.scan(
+    let mut cursor = db.read_view()?.scan(
         model,
         Bound::Unbounded,
         Bound::Unbounded,

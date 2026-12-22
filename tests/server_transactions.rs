@@ -171,13 +171,16 @@ fn another_connection_waits_until_the_transaction_commits() -> anyhow::Result<()
     a.begin()?;
     insert(&mut a, "m", r#"{"n":1}"#)?;
     let mut b = server.client()?;
-    let reader = thread::spawn(move || count(&mut b, "m"));
-    // `b` cannot run anything while `a` holds the lock, so whenever its
-    // request arrives it sees the committed state, never the half-done one.
+    // A write of `b` cannot run while `a` holds the lock: it starts after the
+    // commit, so it lands after both of `a`'s documents.
+    let writer = thread::spawn(move || {
+        insert(&mut b, "m", r#"{"n":3}"#)?;
+        Ok::<_, anyhow::Error>(count(&mut b, "m")?)
+    });
     insert(&mut a, "m", r#"{"n":2}"#)?;
     a.commit()?;
-    let seen = reader.join().map_err(|_| anyhow::anyhow!("panic"))??;
-    ensure!(seen == 2, "b saw {seen}");
+    let seen = writer.join().map_err(|_| anyhow::anyhow!("panic"))??;
+    ensure!(seen == 3, "b saw {seen}");
     Ok(())
 }
 
@@ -188,7 +191,10 @@ fn a_waiting_statement_gets_a_retryable_lock_timeout() -> anyhow::Result<()> {
     let mut b = server.client()?;
     a.create_model("m", None)?;
     a.begin()?;
-    for result in [count(&mut b, "m").map(drop), b.begin()] {
+    // A read does not wait (it sees the last commit); a write and `Begin` do.
+    ensure!(count(&mut b, "m")? == 0);
+    let write = insert(&mut b, "m", r#"{"n":1}"#).map(drop);
+    for result in [write, b.begin().map_err(Into::into)] {
         let (code, state) = failure(result)?;
         ensure!(code == ErrorCode::LockTimeout && code.retryable());
         ensure!(state == TxnState::None, "b has no transaction: {state:?}");

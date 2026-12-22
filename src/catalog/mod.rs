@@ -10,7 +10,9 @@ pub mod error;
 pub(crate) mod indexing;
 pub mod name;
 pub mod schema;
+pub mod view;
 
 pub use database::Database;
 pub use error::CatalogError;
 pub use name::{MAX_NAME_LEN, ModelName};
+pub use view::{ReadSource, ReadView};

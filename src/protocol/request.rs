@@ -54,6 +54,8 @@ pub mod opcode {
     pub const COMMIT: u8 = 0x41;
     /// `Abort`.
     pub const ABORT: u8 = 0x42;
+    /// `BeginRead`.
+    pub const BEGIN_READ: u8 = 0x43;
     /// `Checkpoint`.
     pub const CHECKPOINT: u8 = 0x50;
     /// `Stats`.
@@ -246,6 +248,8 @@ pub enum Request<'a> {
     Commit,
     /// Aborts the transaction.
     Abort,
+    /// Starts a read-only transaction that holds one snapshot (ADR 0019).
+    BeginRead,
     /// Forces a WAL checkpoint.
     Checkpoint,
     /// Returns buffer pool counters.
@@ -281,6 +285,7 @@ impl<'a> Request<'a> {
             Self::Begin => opcode::BEGIN,
             Self::Commit => opcode::COMMIT,
             Self::Abort => opcode::ABORT,
+            Self::BeginRead => opcode::BEGIN_READ,
             Self::Checkpoint => opcode::CHECKPOINT,
             Self::Stats => opcode::STATS,
             Self::Verify => opcode::VERIFY,
@@ -364,6 +369,7 @@ impl<'a> Request<'a> {
             opcode::BEGIN => Self::Begin,
             opcode::COMMIT => Self::Commit,
             opcode::ABORT => Self::Abort,
+            opcode::BEGIN_READ => Self::BeginRead,
             opcode::CHECKPOINT => Self::Checkpoint,
             opcode::STATS => Self::Stats,
             opcode::VERIFY => Self::Verify,
@@ -398,6 +404,7 @@ impl<'a> Request<'a> {
             | Self::Begin
             | Self::Commit
             | Self::Abort
+            | Self::BeginRead
             | Self::Checkpoint
             | Self::Stats
             | Self::Verify => {}
@@ -569,6 +576,7 @@ mod tests {
             Request::Begin,
             Request::Commit,
             Request::Abort,
+            Request::BeginRead,
             Request::Checkpoint,
             Request::Stats,
             Request::Verify,
@@ -606,7 +614,7 @@ mod tests {
                 ))
             ));
         }
-        ensure!(seen.len() == 25, "every opcode is covered");
+        ensure!(seen.len() == 26, "every opcode is covered");
         Ok(())
     }
 
@@ -660,6 +668,9 @@ mod tests {
 
         let (op, body) = encode(&Request::Ping)?;
         ensure!(op == 0x02 && body.is_empty());
+
+        let (op, body) = encode(&Request::BeginRead)?;
+        ensure!(op == 0x43 && body.is_empty());
         Ok(())
     }
 

@@ -14,18 +14,20 @@
 //! request takes.
 
 use std::fmt::{self, Display, Write as _};
+use std::time::{Duration, Instant};
 
-use crate::catalog::{CatalogError, Database};
+use crate::catalog::{CatalogError, Database, ReadSource};
 use crate::document::{DocumentBuilder, DocumentError, DocumentRef};
 use crate::protocol::{
     BodyWriter, ErrorCode, FrameHeader, HEADER_LEN, ProtocolError, Request, Response, TxnState,
-    classify_catalog, classify_document, classify_pager, classify_query, response_opcode,
+    classify_catalog, classify_document, classify_pager, classify_query, opcode, response_opcode,
 };
 use crate::query::QueryError;
 use crate::query::exec;
 use crate::query::filter::Filter;
 use crate::query::update::Update;
 use crate::storage::pager::error::PagerError;
+use crate::storage::pager::snapshot::{DbSnapshot, ReadHandle};
 
 /// The empty document `{}`: version byte, container length 8, zero entries.
 /// A test checks that it parses and equals what the builder writes.
@@ -43,8 +45,8 @@ pub(super) enum Route {
     Statement,
     /// A request that streams batches (`stream`).
     Streaming,
-    /// `Begin`, `Commit` or `Abort`: statements that change what the session
-    /// holds.
+    /// `Begin`, `BeginRead`, `Commit` or `Abort`: statements that change what
+    /// the session holds.
     Transaction,
     /// Anything else after the handshake (`Hello`).
     Unexpected,
@@ -74,8 +76,76 @@ pub(super) const fn route(request: &Request<'_>) -> Route {
         | Request::Aggregate { .. }
         | Request::ListModels
         | Request::ListIndexes { .. } => Route::Streaming,
-        Request::Begin | Request::Commit | Request::Abort => Route::Transaction,
+        Request::Begin | Request::BeginRead | Request::Commit | Request::Abort => {
+            Route::Transaction
+        }
         Request::Hello { .. } => Route::Unexpected,
+    }
+}
+
+/// Whether `opcode` is a read that an idle session serves from a fresh
+/// snapshot, without the database lock (ADR 0019, Q7). Inside a write
+/// transaction the same requests run on the guard, so they see the
+/// transaction's own writes (Q15).
+pub(super) const fn reads_snapshot(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        opcode::FIND_BY_ID
+            | opcode::COUNT
+            | opcode::EXPLAIN
+            | opcode::STATS
+            | opcode::VERIFY
+            | opcode::FIND
+            | opcode::AGGREGATE
+            | opcode::LIST_MODELS
+            | opcode::LIST_INDEXES
+    )
+}
+
+/// What a read-only transaction (`BeginRead`, ADR 0019) does with a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadTxnRoute {
+    /// `Commit` or `Abort`: ends the transaction and drops the snapshot.
+    End,
+    /// `Begin` or `BeginRead`: a transaction is already open.
+    Nested,
+    /// A write or DDL statement: refused with `ReadOnlyTransaction` (408).
+    Write,
+    /// A read or a stream: served from the held snapshot.
+    Snapshot,
+    /// `Checkpoint`: runs on the writer like from any connection. The held
+    /// snapshot pins the WAL, so it is answered `CheckpointBusy`.
+    Writer,
+    /// Anything else (`Ping`, `Hello`): handled as outside a transaction.
+    Other,
+}
+
+/// Decides how a read-only transaction serves `request`.
+pub(super) const fn read_txn_route(request: &Request<'_>) -> ReadTxnRoute {
+    match request {
+        Request::Commit | Request::Abort => ReadTxnRoute::End,
+        Request::Begin | Request::BeginRead => ReadTxnRoute::Nested,
+        Request::CreateModel { .. }
+        | Request::DropModel { .. }
+        | Request::Insert { .. }
+        | Request::Replace { .. }
+        | Request::DeleteById { .. }
+        | Request::UpdateMany { .. }
+        | Request::UpdateOne { .. }
+        | Request::DeleteMany { .. }
+        | Request::CreateIndex { .. }
+        | Request::DropIndex { .. } => ReadTxnRoute::Write,
+        Request::FindById { .. }
+        | Request::Count { .. }
+        | Request::Explain(_)
+        | Request::Stats
+        | Request::Verify
+        | Request::Find(_)
+        | Request::Aggregate { .. }
+        | Request::ListModels
+        | Request::ListIndexes { .. } => ReadTxnRoute::Snapshot,
+        Request::Checkpoint => ReadTxnRoute::Writer,
+        Request::Ping | Request::Hello { .. } => ReadTxnRoute::Other,
     }
 }
 
@@ -106,6 +176,9 @@ pub(super) enum ExecError {
     /// generates it, ADR 0018).
     #[error("the document must have a uuid _id")]
     MissingId,
+    /// The snapshot of a read outlived `max_snapshot_age` (ADR 0019).
+    #[error("the snapshot of this read outlived the maximum snapshot age")]
+    SnapshotTooOld,
 }
 
 impl ExecError {
@@ -117,6 +190,7 @@ impl ExecError {
             Self::Document(e) => classify_document(e),
             Self::Protocol(_) => ErrorCode::Internal,
             Self::MissingId => ErrorCode::MissingId,
+            Self::SnapshotTooOld => ErrorCode::SnapshotTooOld,
         }
     }
 }
@@ -154,8 +228,10 @@ pub(super) fn finish_frame(
     Ok(())
 }
 
-/// Decodes the request frame `body` and runs it. The request is decoded again
-/// here, on the blocking thread, because it borrows the buffer that was moved
+/// Decodes the request frame `body` and runs it. `idle` is the `txn_state` of
+/// an error reply when the engine has no transaction open: `None`, or `Open`
+/// for a connection inside a read-only transaction. The request is decoded
+/// again here, on the blocking thread, because it borrows the buffer that was moved
 /// there; the connection decoded it once to route it.
 ///
 /// # Errors
@@ -163,13 +239,14 @@ pub(super) fn finish_frame(
 /// already) or the reply frame cannot be framed.
 pub(super) fn execute_frame(
     db: &mut Database,
+    idle: TxnState,
     opcode: u8,
     request_id: u32,
     body: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<Outcome, ProtocolError> {
     let request = Request::decode(opcode, body)?;
-    execute(db, request_id, &request, out)
+    execute_idle(db, idle, request_id, &request, out)
 }
 
 /// Runs a statement on `db` and writes the whole reply frame (an error frame
@@ -181,14 +258,150 @@ pub(super) fn execute_frame(
 /// # Errors
 /// A [`ProtocolError`] only if the frame itself cannot be written (a body over
 /// 4 GiB, which the 16 MiB limits rule out).
+#[cfg(test)]
 pub(super) fn execute(
     db: &mut Database,
     request_id: u32,
     request: &Request<'_>,
     out: &mut Vec<u8>,
 ) -> Result<Outcome, ProtocolError> {
+    execute_idle(db, TxnState::None, request_id, request, out)
+}
+
+/// [`execute`] with the `txn_state` that an error reply reports while the
+/// engine has no transaction open.
+fn execute_idle(
+    db: &mut Database,
+    idle: TxnState,
+    request_id: u32,
+    request: &Request<'_>,
+    out: &mut Vec<u8>,
+) -> Result<Outcome, ProtocolError> {
     begin_frame(out);
-    let result = run(db, request, out).and_then(|opcode| {
+    let result = run(db, request, out);
+    settle(out, request_id, result, |code| {
+        if db.in_transaction() {
+            error_state(db, code)
+        } else {
+            idle
+        }
+    })
+}
+
+/// [`execute`] for a read on a fresh snapshot of `reader`, which takes no
+/// lock (ADR 0019). The snapshot is taken here and dropped when this returns.
+/// A read that finishes at least `max_age` after its snapshot was taken is
+/// answered `SnapshotTooOld` instead of its result. There is no transaction on
+/// this path, so an error reply reports `TxnState::None`. A poisoned pager gives
+/// `Outcome::Fatal`, like the writer.
+///
+/// # Errors
+/// A [`ProtocolError`] only if the frame itself cannot be written.
+pub(super) fn execute_read(
+    reader: &ReadHandle,
+    max_age: Duration,
+    request_id: u32,
+    request: &Request<'_>,
+    out: &mut Vec<u8>,
+) -> Result<Outcome, ProtocolError> {
+    begin_frame(out);
+    let result = run_read(reader, max_age, request, out);
+    settle(out, request_id, result, |_| TxnState::None)
+}
+
+/// Decodes the request frame `body` and runs it with [`execute_read`].
+///
+/// # Errors
+/// A [`ProtocolError`] if the body does not decode or the reply cannot be
+/// framed.
+pub(super) fn execute_read_frame(
+    reader: &ReadHandle,
+    max_age: Duration,
+    opcode: u8,
+    request_id: u32,
+    body: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Outcome, ProtocolError> {
+    let request = Request::decode(opcode, body)?;
+    execute_read(reader, max_age, request_id, &request, out)
+}
+
+/// The snapshot of a read-only transaction and what bounds its age.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HeldRead<'a> {
+    /// Gives the pool counters of `Stats`, which belong to no snapshot.
+    pub(super) reader: &'a ReadHandle,
+    /// The held snapshot.
+    pub(super) snapshot: &'a DbSnapshot,
+    /// When the snapshot was taken.
+    pub(super) taken: Instant,
+    /// The server's `max_snapshot_age`.
+    pub(super) max_age: Duration,
+}
+
+impl HeldRead<'_> {
+    /// Whether the snapshot reached its maximum age.
+    fn too_old(&self) -> bool {
+        self.taken.elapsed() >= self.max_age
+    }
+}
+
+/// Runs a read of a read-only transaction on its held snapshot (ADR 0019). A
+/// read that finishes at least `max_age` after the snapshot was taken is
+/// answered `SnapshotTooOld` instead of its result. An error reply reports
+/// `Open`, except `SnapshotTooOld`, which reports `Lost`: the session drops the
+/// snapshot then.
+///
+/// # Errors
+/// A [`ProtocolError`] if the body does not decode or the reply cannot be
+/// framed.
+pub(super) fn execute_held_frame(
+    held: &HeldRead<'_>,
+    opcode: u8,
+    request_id: u32,
+    body: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Outcome, ProtocolError> {
+    let request = Request::decode(opcode, body)?;
+    begin_frame(out);
+    let result = if held.too_old() {
+        Err(ExecError::SnapshotTooOld)
+    } else {
+        let result = match &request {
+            Request::Stats => held
+                .reader
+                .pool_stats()
+                .map_err(ExecError::from)
+                .and_then(|s| write_pool_stats(out, s)),
+            Request::Verify => write_verify(out, held.snapshot),
+            _ => run_query(held.snapshot, &request, out),
+        };
+        if held.too_old() {
+            Err(ExecError::SnapshotTooOld)
+        } else {
+            result
+        }
+    };
+    settle(out, request_id, result, held_state)
+}
+
+/// The `txn_state` of an error reply inside a read-only transaction.
+pub(super) const fn held_state(code: ErrorCode) -> TxnState {
+    match code {
+        ErrorCode::SnapshotTooOld => TxnState::Lost,
+        _ => TxnState::Open,
+    }
+}
+
+/// Seals the reply of `result` in `out`, or replaces it with an error frame
+/// whose `txn_state` comes from `state`.
+fn settle(
+    out: &mut Vec<u8>,
+    request_id: u32,
+    result: Result<u8, ExecError>,
+    state: impl FnOnce(ErrorCode) -> TxnState,
+) -> Result<Outcome, ProtocolError> {
+    let result = result.and_then(|opcode| {
         finish_frame(out, request_id, opcode, false)?;
         Ok(())
     });
@@ -196,7 +409,7 @@ pub(super) fn execute(
         Ok(()) => Ok(Outcome::Replied),
         Err(e) => {
             let code = e.code();
-            write_error(out, request_id, code, error_state(db, code), &e)?;
+            write_error(out, request_id, code, state(code), &e)?;
             Ok(if code == ErrorCode::Poisoned {
                 Outcome::Fatal
             } else {
@@ -371,22 +584,12 @@ fn run(db: &mut Database, request: &Request<'_>, out: &mut Vec<u8>) -> Result<u8
             db.abort()?;
             reply(out, &Response::Ok)
         }
-        Request::FindById { model, id } => find_by_id(db, model, *id, out),
+        Request::FindById { .. } | Request::Count { .. } | Request::Explain(_) => {
+            run_query(db, request, out)
+        }
         Request::DeleteById { model, id } => {
             let deleted = db.delete(model, *id)?;
             reply(out, &Response::Deleted(deleted))
-        }
-        Request::Count { model, filter } => {
-            let empty = DocumentRef::parse(&EMPTY_DOC)?;
-            let root = filter.as_ref().unwrap_or(&empty).root();
-            let n = exec::count(db, model, &Filter::new(root)?)?;
-            reply(out, &Response::Count(n))
-        }
-        Request::Explain(find) => {
-            let filter = Filter::new(find.filter.root())?;
-            let written = exec::explain(db, find.model, &filter, |plan| write_text(out, plan))?;
-            written?;
-            Ok(response_opcode::TEXT)
         }
         Request::UpdateMany {
             model,
@@ -417,6 +620,7 @@ fn run(db: &mut Database, request: &Request<'_>, out: &mut Vec<u8>) -> Result<u8
         | Request::Verify => run_admin(db, request, out),
         Request::Hello { .. }
         | Request::Ping
+        | Request::BeginRead
         | Request::ListModels
         | Request::Find(_)
         | Request::Aggregate { .. }
@@ -424,6 +628,87 @@ fn run(db: &mut Database, request: &Request<'_>, out: &mut Vec<u8>) -> Result<u8
             request.opcode(),
         ))),
     }
+}
+
+/// The point reads that run on any [`ReadSource`]: the guard of the writer or
+/// a snapshot. One body for both, so the two paths cannot differ.
+fn run_query(
+    src: &impl ReadSource,
+    request: &Request<'_>,
+    out: &mut Vec<u8>,
+) -> Result<u8, ExecError> {
+    match request {
+        Request::FindById { model, id } => find_by_id(src, model, *id, out),
+        Request::Count { model, filter } => {
+            let empty = DocumentRef::parse(&EMPTY_DOC)?;
+            let root = filter.as_ref().unwrap_or(&empty).root();
+            let n = exec::count(src, model, &Filter::new(root)?)?;
+            reply(out, &Response::Count(n))
+        }
+        Request::Explain(find) => {
+            let filter = Filter::new(find.filter.root())?;
+            let written = exec::explain(src, find.model, &filter, |plan| write_text(out, plan))?;
+            written?;
+            Ok(response_opcode::TEXT)
+        }
+        _ => Err(ExecError::Protocol(ProtocolError::UnknownOpcode(
+            request.opcode(),
+        ))),
+    }
+}
+
+/// The statements of [`reads_snapshot`] that are not streams, on a fresh
+/// snapshot of `reader`. `Stats` reads the shared pool counters, which belong
+/// to no snapshot.
+fn run_read(
+    reader: &ReadHandle,
+    max_age: Duration,
+    request: &Request<'_>,
+    out: &mut Vec<u8>,
+) -> Result<u8, ExecError> {
+    if matches!(request, Request::Stats) {
+        return write_pool_stats(out, reader.pool_stats()?);
+    }
+    let snapshot = reader.snapshot()?;
+    let taken = Instant::now();
+    let result = match request {
+        Request::Verify => write_verify(out, &snapshot),
+        _ => run_query(&snapshot, request, out),
+    };
+    // The snapshot is released first, whatever the verdict.
+    drop(snapshot);
+    if taken.elapsed() >= max_age {
+        return Err(ExecError::SnapshotTooOld);
+    }
+    result
+}
+
+fn write_pool_stats(
+    out: &mut Vec<u8>,
+    s: crate::storage::pager::PoolStats,
+) -> Result<u8, ExecError> {
+    write_info(
+        out,
+        &[
+            ("hits", int(s.hits)),
+            ("misses", int(s.misses)),
+            ("evictions", int(s.evictions)),
+            ("write_backs", int(s.write_backs)),
+        ],
+    )
+}
+
+fn write_verify(out: &mut Vec<u8>, src: &impl ReadSource) -> Result<u8, ExecError> {
+    let s = src.read_view()?.verify()?;
+    write_info(
+        out,
+        &[
+            ("height", int(s.height)),
+            ("entries", int(s.entries)),
+            ("node_pages", int(s.node_pages)),
+            ("overflow_pages", int(s.overflow_pages)),
+        ],
+    )
 }
 
 /// The index and maintenance statements of [`run`].
@@ -451,30 +736,8 @@ fn run_admin(db: &mut Database, request: &Request<'_>, out: &mut Vec<u8>) -> Res
                 &[("wal_before", int(before)), ("wal_after", int(after))],
             )
         }
-        Request::Stats => {
-            let s = db.engine().pager().pool_stats()?;
-            write_info(
-                out,
-                &[
-                    ("hits", int(s.hits)),
-                    ("misses", int(s.misses)),
-                    ("evictions", int(s.evictions)),
-                    ("write_backs", int(s.write_backs)),
-                ],
-            )
-        }
-        Request::Verify => {
-            let s = db.verify()?;
-            write_info(
-                out,
-                &[
-                    ("height", int(s.height)),
-                    ("entries", int(s.entries)),
-                    ("node_pages", int(s.node_pages)),
-                    ("overflow_pages", int(s.overflow_pages)),
-                ],
-            )
-        }
+        Request::Stats => write_pool_stats(out, db.engine().pager().pool_stats()?),
+        Request::Verify => write_verify(out, db),
         _ => Err(ExecError::Protocol(ProtocolError::UnknownOpcode(
             request.opcode(),
         ))),
@@ -495,12 +758,12 @@ fn write_result(out: &mut Vec<u8>, r: exec::UpdateResult) -> Result<u8, ExecErro
 /// the `Found` prefix are inserted in front of it, so no second buffer is
 /// needed (one `memmove` of the document).
 fn find_by_id(
-    db: &Database,
+    src: &impl ReadSource,
     model: &str,
     id: crate::document::Uuid,
     out: &mut Vec<u8>,
 ) -> Result<u8, ExecError> {
-    if !db.find(model, id, out)? {
+    if !src.read_view()?.find(model, id, out)? {
         begin_frame(out);
         return reply(out, &Response::Found(None));
     }

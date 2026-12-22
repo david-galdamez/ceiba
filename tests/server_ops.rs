@@ -374,7 +374,10 @@ fn a_long_wait_for_the_lock_is_a_retryable_error() -> anyhow::Result<()> {
     c.create_model("m", None)?;
 
     let guard = server.hold_lock()?;
-    match c.count("m", None) {
+    // Reads run on snapshots and do not wait for the lock (ADR 0019).
+    ensure!(c.count("m", None)? == 0);
+    // A write does.
+    match c.create_model("other", None) {
         Err(ClientError::Server {
             error_code: Some(ErrorCode::LockTimeout),
             retryable: true,
@@ -385,6 +388,6 @@ fn a_long_wait_for_the_lock_is_a_retryable_error() -> anyhow::Result<()> {
     // Pings do not need the database, so the connection answers meanwhile.
     c.ping()?;
     drop(guard);
-    ensure!(c.count("m", None)? == 0);
+    c.create_model("other", None)?;
     Ok(())
 }

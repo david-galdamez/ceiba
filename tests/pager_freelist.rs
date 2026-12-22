@@ -313,6 +313,7 @@ fn a_freed_page_is_reused_and_the_file_does_not_grow() -> anyhow::Result<()> {
         "free_page_count after allocate"
     );
     ensure!(pager.page_count() == 4, "allocate grew page_count");
+    pager.checkpoint()?; // the file is written at a checkpoint only (ADR 0019)
     ensure!(file_len(&path)? == 2048, "the file grew");
 
     // The reused page works like any other page.
@@ -338,6 +339,7 @@ fn allocation_is_lifo_and_then_grows_the_file() -> anyhow::Result<()> {
             "got page {id}, expected {expected}"
         );
     }
+    pager.checkpoint()?; // the file is written at a checkpoint only (ADR 0019)
     ensure!(file_len(&path)? == 9 * 512, "reusing pages grew the file");
 
     let id = pager.allocate_page()?;
@@ -498,6 +500,7 @@ fn allocate_reports_a_head_with_a_bad_checksum() -> anyhow::Result<()> {
     let mut pager = create_with_pages(&path, 3)?;
     pager.free_page(PageId::new(3))?;
     pager.set_pool_capacity(0)?; // the file is edited under a live pager
+    pager.checkpoint()?; // reads prefer the WAL image (ADR 0019); make the file the source
     patch(&path, file_offset(3, 100)?, &[0xFF])?;
     let before = fs::read(&path)?;
 
@@ -523,6 +526,7 @@ fn allocate_rejects_a_next_page_past_the_end() -> anyhow::Result<()> {
     let mut pager = create_with_pages(&path, 3)?;
     free_all(&mut pager, &[2, 3])?;
     pager.set_pool_capacity(0)?; // the file is edited under a live pager
+    pager.checkpoint()?; // reads prefer the WAL image (ADR 0019); make the file the source
     set_u32_and_restamp(&path, 3, OFF_NEXT_FREE, 99)?;
     let before = fs::read(&path)?;
 
@@ -655,6 +659,7 @@ fn verify_reports_a_page_with_a_bad_checksum() -> anyhow::Result<()> {
     let mut pager = create_with_pages(&path, 4)?;
     free_all(&mut pager, &[2, 3, 4])?;
     pager.set_pool_capacity(0)?; // the file is edited under a live pager
+    pager.checkpoint()?; // reads prefer the WAL image (ADR 0019); make the file the source
     patch(&path, file_offset(3, 100)?, &[0xFF])?;
 
     let err = verify_err(&pager)?;
@@ -763,6 +768,7 @@ fn run_against_model(ops: &[Op]) -> anyhow::Result<()> {
     ensure!(pager.page_count() == next_new, "page_count");
     ensure!(pager.free_page_count() == free_count, "free_page_count");
     pager.verify_freelist()?;
+    pager.checkpoint()?; // the file is written at a checkpoint only (ADR 0019)
     ensure!(
         file_len(&path)? == u64::from(next_new).checked_mul(512).context("overflow")?,
         "file length"

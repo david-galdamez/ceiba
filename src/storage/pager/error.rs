@@ -150,15 +150,18 @@ pub enum PagerError {
     FreelistCorrupted { page: PageId, reason: &'static str },
 
     /// A commit failed at or after the WAL fsync, so the state of the files is
-    /// unknown (ADR 0006, D5). Every call fails until the file is reopened,
-    /// which runs recovery.
+    /// unknown (ADR 0006, D5), or a panic happened while a thread held one of
+    /// the pager's locks (ADR 0019, Q16), so the shared state cannot be
+    /// trusted. Every call fails until the file is reopened, which runs
+    /// recovery.
     #[error("Pager is poisoned by a failed commit; reopen the database")]
     Poisoned,
 
-    /// The buffer pool was already borrowed when a pager call needed it.
-    /// Internal invariant: it needs re-entrancy, which the pager never does.
-    #[error("buffer pool is busy")]
-    PoolBusy,
+    /// The WAL index rejected an entry (for example a non-increasing LSN).
+    /// Internal invariant: commit LSNs always increase. Raised after the WAL
+    /// fsync, so the pager is poisoned.
+    #[error("WAL index error: {0}")]
+    WalIndex(#[from] crate::storage::pager::wal_index::WalIndexError),
 
     /// A write was attempted outside an operation. Internal invariant: the
     /// public writers always run inside [`Pager::atomic`](crate::storage::pager::disk::Pager::atomic).
@@ -189,4 +192,12 @@ pub enum PagerError {
     /// too (ADR 0015).
     #[error("Transaction aborted by a failed statement")]
     TransactionAborted,
+
+    /// An explicit [`Pager::checkpoint`](crate::storage::pager::disk::Pager::checkpoint)
+    /// was refused because a snapshot still reads the WAL at an LSN below its
+    /// end (ADR 0019). Nothing was changed. Retryable: call again after the
+    /// snapshot is dropped. The automatic checkpoints (WAL threshold, `sync`,
+    /// drop) never return it; they defer silently.
+    #[error("Checkpoint busy: a reader snapshot still needs the WAL")]
+    CheckpointBusy,
 }

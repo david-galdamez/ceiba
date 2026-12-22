@@ -4,7 +4,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore, TryAcquireError, watch};
@@ -18,6 +18,13 @@ use super::conn;
 use super::session::Session;
 use crate::catalog::Database;
 use crate::storage::pager::error::PagerError;
+use crate::storage::pager::snapshot::ReadHandle;
+
+/// How long the final checkpoint waits for readers that outlived their
+/// connection to drop their snapshots.
+const READER_DRAIN: Duration = Duration::from_secs(5);
+/// Pause between the checks of the final checkpoint.
+const READER_POLL: Duration = Duration::from_millis(10);
 
 /// Why a shutdown did not finish cleanly.
 #[derive(Debug, thiserror::Error)]
@@ -65,12 +72,16 @@ impl Server {
         // The sender is shared: a poisoned server stops itself from a
         // connection (ADR 0017, ADR 0018).
         let stop_tx = Arc::new(stop_tx);
+        // Reads take snapshots through this handle, without the mutex
+        // (ADR 0019). It is taken once, before the database is shared.
+        let reader = database.read_handle();
         let database = Arc::new(Mutex::new(database));
         let weak = Arc::downgrade(&database);
         let task = tokio::spawn(accept_loop(
             listener,
             Arc::new(config),
             database,
+            reader,
             Arc::clone(&stop_tx),
             stop_rx,
         ));
@@ -120,8 +131,9 @@ impl ServerHandle {
     /// 3. Past `shutdown_deadline` the remaining connection tasks are
     ///    aborted.
     /// 4. On a blocking thread: take the lock, abort any transaction left
-    ///    open by an aborted task, checkpoint (skipped when poisoned) and
-    ///    drop the database, which releases the file lock.
+    ///    open by an aborted task, checkpoint (skipped when poisoned; waits up
+    ///    to 5 s for a reader that outlived its connection to drop its
+    ///    snapshot, then skips it) and drop the database, which releases the file lock.
     ///
     /// The server may already be stopping (a poisoned server stops itself);
     /// this then just waits for it and returns the same report.
@@ -141,6 +153,7 @@ async fn accept_loop(
     listener: TcpListener,
     config: Arc<ServerConfig>,
     database: Arc<Mutex<Database>>,
+    reader: ReadHandle,
     stop_tx: Arc<watch::Sender<bool>>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<ShutdownReport, ServerError> {
@@ -166,6 +179,7 @@ async fn accept_loop(
                 let span = info_span!("conn", conn_id = next_id, %peer);
                 let session = Session::new(
                     Arc::clone(&database),
+                    reader.clone(),
                     Arc::clone(&stop_tx),
                     Arc::clone(&poisoned),
                     Arc::clone(&config),
@@ -180,7 +194,7 @@ async fn accept_loop(
     let forced = drain(&mut conns, config.shutdown_deadline).await;
     let poisoned = poisoned.load(Ordering::SeqCst);
     info!(forced, poisoned, "connections closed: closing the database");
-    let report = close_database(database, forced, poisoned).await;
+    let report = close_database(database, reader, forced, poisoned).await;
     match &report {
         Ok(report) => info!(?report, "stopped"),
         Err(e) => error!(error = %e, "stopped with an error"),
@@ -218,6 +232,7 @@ async fn drain(conns: &mut JoinSet<()>, deadline: Duration) -> usize {
 /// the checkpoint are done but the file stays open until that clone drops.
 async fn close_database(
     database: Arc<Mutex<Database>>,
+    reader: ReadHandle,
     forced: usize,
     poisoned: bool,
 ) -> Result<ShutdownReport, ServerError> {
@@ -234,17 +249,14 @@ async fn close_database(
             warn!("the server is poisoned: skipping the final checkpoint");
             false
         } else {
-            match guard.engine_mut().pager_mut().checkpoint() {
-                Ok(()) => true,
-                Err(PagerError::Poisoned) => {
-                    warn!("the pager is poisoned: skipped the final checkpoint");
-                    false
-                }
+            match checkpoint_when_readers_leave(&mut guard) {
+                Ok(done) => done,
                 Err(e) => return Err(ServerError::Checkpoint(e)),
             }
         };
         drop(guard);
         drop(database);
+        drop(reader);
         Ok(ShutdownReport {
             forced,
             aborted_transaction,
@@ -253,6 +265,37 @@ async fn close_database(
         })
     })
     .await?
+}
+
+/// The final checkpoint. A snapshot read by a task that outlived its
+/// connection (an aborted one) may still be pinned, and then the pager says
+/// `CheckpointBusy` (ADR 0019): wait up to [`READER_DRAIN`] for it to end,
+/// polling. Returns whether the checkpoint ran. If a snapshot still blocks it
+/// after the wait, the checkpoint is skipped and reported as not done, which
+/// loses nothing: the WAL is durable and the next open recovers from it
+/// (ADR 0006). A poisoned pager is skipped the same way.
+///
+/// Note: this polls, because the pager has no way to wait for the last
+/// reader to leave. The wait is on a blocking thread and only at shutdown.
+fn checkpoint_when_readers_leave(db: &mut Database) -> Result<bool, PagerError> {
+    let start = Instant::now();
+    loop {
+        match db.engine_mut().pager_mut().checkpoint() {
+            Ok(()) => return Ok(true),
+            Err(PagerError::Poisoned) => {
+                warn!("the pager is poisoned: skipped the final checkpoint");
+                return Ok(false);
+            }
+            Err(PagerError::CheckpointBusy) if start.elapsed() < READER_DRAIN => {
+                std::thread::sleep(READER_POLL);
+            }
+            Err(PagerError::CheckpointBusy) => {
+                warn!("a reader still holds a snapshot: skipped the final checkpoint");
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn spawn_connection(

@@ -14,15 +14,17 @@ use std::path::Path;
 
 use crate::catalog::descriptor::{self, Descriptor, IndexFields, IndexInput};
 use crate::catalog::error::CatalogError;
-use crate::catalog::indexing::{backfill, maintain, verify_indexes};
+use crate::catalog::indexing::{backfill, maintain};
 use crate::catalog::name::ModelName;
 use crate::catalog::schema::{check_schema, validate};
+use crate::catalog::view::{ReadSource, ReadView, lookup};
 use crate::document::{ArrayRef, DocumentRef, ObjectRef, Uuid};
 use crate::index::spec::{IndexRef, MAX_INDEXES, validate_spec};
-use crate::storage::btree::{BTree, BTreeEngine, BTreeScan, TreeStats, verify_file};
-use crate::storage::engine::{Direction, EngineCursor, StorageEngine};
+use crate::storage::btree::{BTree, BTreeEngine, BTreeScan, TreeStats};
+use crate::storage::engine::Direction;
 use crate::storage::pager::disk::{Pager, PagerOptions};
 use crate::storage::pager::error::PagerError;
+use crate::storage::pager::snapshot::ReadHandle;
 use crate::storage::pager::types::PageId;
 
 /// A database file: the engine and the root of the catalog tree.
@@ -88,20 +90,6 @@ fn bootstrap(pager: &mut Pager) -> Result<BTree, CatalogError> {
         p.set_catalog_root(Some(tree.root()))?;
         Ok(tree)
     })
-}
-
-/// Reads the descriptor of `name` from the catalog into `buf` and parses it.
-fn lookup<'b>(
-    catalog: BTree,
-    pager: &Pager,
-    name: &ModelName<'_>,
-    buf: &'b mut Vec<u8>,
-) -> Result<Descriptor<'b>, CatalogError> {
-    buf.clear();
-    if !catalog.get(pager, name.as_bytes(), buf)? {
-        return Err(CatalogError::ModelNotFound);
-    }
-    Descriptor::parse(buf)
 }
 
 /// Rewrites the descriptor of `name` with `indexes`, keeping its root and
@@ -198,6 +186,15 @@ impl Database {
     /// A [`CatalogError::Pager`] with `NoTransaction` or `Poisoned`.
     pub fn abort(&mut self) -> Result<(), CatalogError> {
         Ok(self.engine.pager_mut().abort_transaction()?)
+    }
+
+    /// Returns a handle that takes snapshots of the committed database from
+    /// any thread, without borrowing the database (ADR 0019). A snapshot sees
+    /// the last commit as of its creation and never an open transaction's
+    /// uncommitted pages.
+    #[must_use]
+    pub fn read_handle(&self) -> ReadHandle {
+        self.engine.pager().read_handle()
     }
 
     /// Whether an explicit transaction is open.
@@ -429,8 +426,7 @@ impl Database {
     }
 
     /// Calls `f` with each index of `model`, in creation order: name, fields
-    /// and `unique` are on the [`IndexRef`]. The view borrows a buffer that is
-    /// dropped when this returns.
+    /// and `unique` are on the [`IndexRef`]. See [`ReadView::indexes`].
     ///
     /// # Errors
     ///
@@ -439,12 +435,9 @@ impl Database {
     pub fn indexes(
         &self,
         model: &str,
-        mut f: impl FnMut(IndexRef<'_>) -> Result<(), CatalogError>,
+        f: impl FnMut(IndexRef<'_>) -> Result<(), CatalogError>,
     ) -> Result<(), CatalogError> {
-        let name = ModelName::parse(model)?;
-        let mut buf = Vec::new();
-        let descriptor = lookup(self.catalog, self.engine.pager(), &name, &mut buf)?;
-        descriptor.indexes().try_for_each(&mut f)
+        self.view().indexes(model, f)
     }
 
     /// Inserts the document `doc` under `id` in `model`, as one pager
@@ -572,42 +565,6 @@ impl Database {
         })
     }
 
-    /// Runs `f` with the pager and the tree, schema and indexes of `model`:
-    /// the read-only twin of [`Database::write_model`] (ADR 0014, decision
-    /// 10). It is not an atomic operation and writes nothing. `f` can open an
-    /// index cursor and look documents up, because both only borrow `&Pager`.
-    ///
-    /// # Errors
-    ///
-    /// [`CatalogError::InvalidName`], [`CatalogError::ModelNotFound`],
-    /// [`CatalogError::CorruptCatalog`] or a tree error (all converted into
-    /// `E`), or whatever `f` returns.
-    pub(crate) fn read_model<R, E>(
-        &self,
-        model: &str,
-        f: impl FnOnce(&Pager, ModelRef<'_>) -> Result<R, E>,
-    ) -> Result<R, E>
-    where
-        E: From<CatalogError>,
-    {
-        let name = ModelName::parse(model).map_err(E::from)?;
-        let pager = self.engine.pager();
-        // Allowed owned buffer: the descriptor bytes that `ModelRef` borrows.
-        let mut buf = Vec::new();
-        let descriptor = lookup(self.catalog, pager, &name, &mut buf).map_err(E::from)?;
-        let tree = BTree::open(pager, descriptor.root)
-            .map_err(CatalogError::from)
-            .map_err(E::from)?;
-        f(
-            pager,
-            ModelRef {
-                tree,
-                schema: descriptor.schema,
-                indexes: descriptor.indexes,
-            },
-        )
-    }
-
     /// Copies the document stored under `id` in `model` into `out` (cleared
     /// first) and returns whether it exists.
     ///
@@ -616,11 +573,7 @@ impl Database {
     /// [`CatalogError::InvalidName`], [`CatalogError::ModelNotFound`],
     /// [`CatalogError::CorruptCatalog`], or a tree error.
     pub fn find(&self, model: &str, id: Uuid, out: &mut Vec<u8>) -> Result<bool, CatalogError> {
-        let name = ModelName::parse(model)?;
-        let pager = self.engine.pager();
-        let root = lookup(self.catalog, pager, &name, out)?.root;
-        out.clear();
-        Ok(BTree::open(pager, root)?.get(pager, id.as_bytes(), out)?)
+        self.view().find(model, id, out)
     }
 
     /// Deletes the document stored under `id` in `model` and its entry in
@@ -665,11 +618,7 @@ impl Database {
         upper: Bound<&'a [u8]>,
         dir: Direction,
     ) -> Result<BTreeScan<'a>, CatalogError> {
-        let name = ModelName::parse(model)?;
-        let mut buf = Vec::new();
-        let root = lookup(self.catalog, self.engine.pager(), &name, &mut buf)?.root;
-        let tree = self.engine.open_tree(root)?;
-        Ok(self.engine.scan(tree, lower, upper, dir)?)
+        self.view().scan(model, lower, upper, dir)
     }
 
     /// Calls `f` with every model, in name order. The name and descriptor
@@ -681,26 +630,9 @@ impl Database {
     /// a bad descriptor, whatever `f` returns, or a tree error.
     pub fn models(
         &self,
-        mut f: impl FnMut(ModelName<'_>, Descriptor<'_>) -> Result<(), CatalogError>,
+        f: impl FnMut(ModelName<'_>, Descriptor<'_>) -> Result<(), CatalogError>,
     ) -> Result<(), CatalogError> {
-        let mut cursor = self.engine.scan(
-            self.catalog,
-            Bound::Unbounded,
-            Bound::Unbounded,
-            Direction::Forward,
-        )?;
-        let mut value = Vec::new();
-        while let Some(key) = cursor.next_entry(Some(&mut value))? {
-            let name = std::str::from_utf8(key)
-                .ok()
-                .and_then(|text| ModelName::parse(text).ok())
-                .ok_or(CatalogError::CorruptCatalog(
-                    "catalog key is not a model name",
-                ))?;
-            f(name, Descriptor::parse(&value)?)?;
-        }
-
-        Ok(())
+        self.view().models(f)
     }
 
     /// Checks the catalog tree, every model tree and every index tree, and
@@ -720,21 +652,15 @@ impl Database {
     /// for an index that does not match its model, or the errors of
     /// [`Database::models`].
     pub fn verify(&self) -> Result<TreeStats, CatalogError> {
-        let pager = self.engine.pager();
-        let mut trees = vec![self.catalog];
-        self.models(|_, descriptor| {
-            trees.push(BTree::open(pager, descriptor.root)?);
-            for ix in descriptor.indexes() {
-                trees.push(BTree::open(pager, ix.root())?);
-            }
-            Ok(())
-        })?;
-        let stats = verify_file(pager, &trees)?;
+        self.view().verify()
+    }
 
-        self.models(|_, descriptor| {
-            verify_indexes(pager, BTree::open(pager, descriptor.root)?, &descriptor)
-        })?;
-        Ok(stats)
+    /// The read side of the database over the writer's pager: the same code
+    /// a snapshot runs (see [`ReadView`]). It sees the open transaction's
+    /// uncommitted writes.
+    #[must_use]
+    pub fn view(&self) -> ReadView<'_> {
+        ReadView::with_catalog(self.engine.pager(), self.catalog)
     }
 
     /// The engine under the database.
@@ -747,5 +673,11 @@ impl Database {
     /// trees, the sync mode, or a checkpoint).
     pub const fn engine_mut(&mut self) -> &mut BTreeEngine {
         &mut self.engine
+    }
+}
+
+impl ReadSource for Database {
+    fn read_view(&self) -> Result<ReadView<'_>, CatalogError> {
+        Ok(self.view())
     }
 }

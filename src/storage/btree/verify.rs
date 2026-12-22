@@ -40,8 +40,9 @@ use crate::storage::btree::{
     overflow::{OverflowPage, overflow_capacity},
     tree::{BTree, MAX_TREE_HEIGHT},
 };
+use crate::storage::pager::read::PageRead;
 use crate::storage::pager::{
-    disk::Pager,
+    freelist::verify_freelist,
     page::{PageType, page_type},
     types::PageId,
 };
@@ -100,7 +101,7 @@ const fn bump(n: &mut usize) {
 /// Checks that `key` is a valid key at cell `index` of the node `id`: not too
 /// long and inside `[lo, hi)`.
 fn check_key(
-    pager: &Pager,
+    pager: &dyn PageRead,
     id: PageId,
     index: usize,
     key: &[u8],
@@ -125,7 +126,7 @@ fn check_key(
 }
 
 fn walk(
-    pager: &Pager,
+    pager: &dyn PageRead,
     id: PageId,
     lo: Option<&[u8]>,
     hi: Option<&[u8]>,
@@ -228,7 +229,7 @@ fn walk(
 /// `first`. Every page must be new, valid and full unless it is the last, and
 /// the data must add up to `len`.
 fn walk_chain(
-    pager: &Pager,
+    pager: &dyn PageRead,
     leaf: PageId,
     index: usize,
     len: u32,
@@ -273,7 +274,7 @@ fn walk_chain(
 
 /// Walks one tree with the shared `seen` set and returns its counts.
 fn verify_one(
-    pager: &Pager,
+    pager: &dyn PageRead,
     tree: BTree,
     seen: &mut HashSet<PageId>,
 ) -> Result<TreeStats, BTreeError> {
@@ -305,7 +306,7 @@ fn verify_one(
 /// Returns [`BTreeError::Invariant`] with the page and the rule that failed,
 /// [`BTreeError::Node`] if a page does not decode (including an unknown page
 /// type byte), and [`BTreeError::Pager`] if a read fails.
-pub fn verify_tree(pager: &Pager, tree: BTree) -> Result<TreeStats, BTreeError> {
+pub fn verify_tree(pager: &dyn PageRead, tree: BTree) -> Result<TreeStats, BTreeError> {
     verify_one(pager, tree, &mut HashSet::new())
 }
 
@@ -322,7 +323,7 @@ pub fn verify_tree(pager: &Pager, tree: BTree) -> Result<TreeStats, BTreeError> 
 /// [`Violation::PageReachedTwice`]), [`BTreeError::Pager`] if the free list is
 /// corrupt, and [`Violation::PageAccounting`] if the pages of the trees plus
 /// the free pages do not add up to the pages of the file.
-pub fn verify_file(pager: &Pager, trees: &[BTree]) -> Result<TreeStats, BTreeError> {
+pub fn verify_file(pager: &dyn PageRead, trees: &[BTree]) -> Result<TreeStats, BTreeError> {
     let mut seen = HashSet::new();
     let mut total = TreeStats::default();
     for &tree in trees {
@@ -332,9 +333,10 @@ pub fn verify_file(pager: &Pager, trees: &[BTree]) -> Result<TreeStats, BTreeErr
         total.node_pages = total.node_pages.saturating_add(stats.node_pages);
         total.overflow_pages = total.overflow_pages.saturating_add(stats.overflow_pages);
     }
-    pager.verify_freelist()?;
-    let free = pager.free_page_count();
-    let in_file = pager.page_count().saturating_sub(1);
+    verify_freelist(pager)?;
+    let header = pager.header();
+    let free = header.freelist_count;
+    let in_file = header.page_count.saturating_sub(1);
     let accounted = u32::try_from(seen.len())
         .ok()
         .and_then(|n| n.checked_add(free));

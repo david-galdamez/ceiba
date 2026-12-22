@@ -9,6 +9,8 @@ mod wire;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
@@ -412,7 +414,7 @@ fn a_slow_reader_gets_the_full_result() -> anyhow::Result<()> {
 }
 
 #[test]
-fn a_client_that_disconnects_mid_stream_releases_the_lock() -> anyhow::Result<()> {
+fn a_client_that_disconnects_mid_stream_releases_its_snapshot() -> anyhow::Result<()> {
     let server = TestServer::start(|c| c.lock_wait = Duration::from_millis(500))?;
     big_model(&server)?;
     let filter = json_doc("{}")?;
@@ -422,33 +424,34 @@ fn a_client_that_disconnects_mid_stream_releases_the_lock() -> anyhow::Result<()
         &Request::Find(find_every_document(&DocumentRef::parse(&filter)?)),
     )?;
     // The first frame proves the stream runs. `a` reads nothing more, so the
-    // executor stalls on a full channel and keeps the lock: a second client
-    // waits and gets the retryable timeout.
+    // executor stalls on a full channel. It holds a snapshot, not the lock:
+    // a second client reads and writes freely (ADR 0019).
     ensure!(matches!(a.recv()?.response()?, Response::Batch { .. }));
     let mut b = server.client()?;
-    let timed_out = b.count("m", None);
-    ensure!(
-        server_code(timed_out)? == ErrorCode::LockTimeout,
-        "the stream does not hold the lock"
-    );
+    ensure!(b.count("m", None)? == 32);
+    let extra = doc_with_id(id(500), r#"{"n":500,"pad":""}"#)?;
+    b.insert("m", &DocumentRef::parse(&extra)?)?;
+    // The stalled stream pins its snapshot, behind the commit above, so an
+    // explicit checkpoint is busy (the retryable `CheckpointBusy`).
+    ensure!(server_code(b.checkpoint().map(drop))? == ErrorCode::CheckpointBusy);
 
     // `a` goes away with data unread. The write fails, the receiver is
-    // dropped, the scan breaks and the lock is released.
+    // dropped, the scan breaks and the snapshot is released.
     drop(a);
     let start = Instant::now();
     loop {
-        match b.count("m", None) {
-            Ok(n) => {
-                ensure!(n == 32);
-                break;
-            }
+        match b.checkpoint() {
+            Ok(_) => break,
             Err(ClientError::Server {
-                error_code: Some(ErrorCode::LockTimeout),
+                error_code: Some(ErrorCode::CheckpointBusy),
                 ..
-            }) if start.elapsed() < Duration::from_secs(15) => {}
+            }) if start.elapsed() < Duration::from_secs(15) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             Err(e) => bail!("{e:?}"),
         }
     }
+    ensure!(b.count("m", None)? == 33);
     Ok(())
 }
 
@@ -463,10 +466,26 @@ fn a_reader_that_stalls_is_cut_by_the_write_timeout() -> anyhow::Result<()> {
         &Request::Find(find_every_document(&DocumentRef::parse(&filter)?)),
     )?;
     ensure!(matches!(a.recv()?.response()?, Response::Batch { .. }));
-    // `a` stays connected and silent. A second client waits for the lock
-    // (5 s by default) and gets it when the write times out.
+    // `a` stays connected and silent. The write times out, the receiver is
+    // dropped and the stream ends: a checkpoint, which needs every snapshot
+    // gone, succeeds once that has happened.
     let mut b = server.client()?;
     ensure!(b.count("m", None)? == 32);
+    let extra = doc_with_id(id(500), r#"{"n":500,"pad":""}"#)?;
+    b.insert("m", &DocumentRef::parse(&extra)?)?;
+    let start = Instant::now();
+    loop {
+        match b.checkpoint() {
+            Ok(_) => break,
+            Err(ClientError::Server {
+                error_code: Some(ErrorCode::CheckpointBusy),
+                ..
+            }) if start.elapsed() < Duration::from_secs(15) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => bail!("{e:?}"),
+        }
+    }
     drop(a);
     Ok(())
 }
@@ -616,9 +635,12 @@ fn aggregate_streams_the_output_and_explains() -> anyhow::Result<()> {
 fn a_panic_in_a_statement_poisons_the_server_and_commits_nothing() -> anyhow::Result<()> {
     let ghost = id(900);
     let ghost_doc = doc_with_id(ghost, r#"{"n":900}"#)?;
+    // Armed after the setup inserts, so only the probe panics.
+    let armed = Arc::new(AtomicBool::new(false));
+    let hook_armed = Arc::clone(&armed);
     let mut server = TestServer::start(move |c| {
         c.fault = Some(FaultHook::new(move |op, db| {
-            if op != opcode::COUNT {
+            if op != opcode::INSERT || !hook_armed.load(Ordering::SeqCst) {
                 return;
             }
             // Stage a write that is never committed, then panic: the pager
@@ -633,14 +655,16 @@ fn a_panic_in_a_statement_poisons_the_server_and_commits_nothing() -> anyhow::Re
     let mut bystander = server.client()?;
     fill(&mut c, 3, 8)?;
     bystander.ping()?;
+    armed.store(true, Ordering::SeqCst);
 
     // The statement that panics gets `Poisoned`, and its connection closes.
     let mut w = server.wire()?;
+    let probe = doc_with_id(id(901), r#"{"n":901}"#)?;
     w.send(
         21,
-        &Request::Count {
+        &Request::Insert {
             model: "m",
-            filter: None,
+            doc: DocumentRef::parse(&probe)?,
         },
     )?;
     let reply = w.recv()?;
@@ -685,7 +709,9 @@ fn a_panic_in_a_statement_poisons_the_server_and_commits_nothing() -> anyhow::Re
 #[test]
 fn a_panic_during_a_stream_ends_it_with_poisoned() -> anyhow::Result<()> {
     let server = TestServer::start(|c| {
-        c.fault = Some(FaultHook::new(|op, _| {
+        // `ListModels` of an idle session runs on a snapshot, so this is the
+        // hook of the read path.
+        c.fault = Some(FaultHook::on_read(|op| {
             if op == opcode::LIST_MODELS {
                 std::panic::resume_unwind(Box::new("injected panic"));
             }

@@ -190,10 +190,11 @@ ADRs are required for: owned data instead of references (5.1), any `unsafe`
 | Document `_id`        | UUID                                                  |
 | Query language | JSON filters (MongoDB-style) over borrowed documents, planner over `_id` and secondary indexes, push executor; aggregation pipeline (`$match`, `$project`, `$skip`, `$limit`, `$sort`, `$count`, `$group`) with blocking stages capped at 100 MiB and index-backed `$sort` (ADRs 0012, 0016); `$set`/`$unset`/`$inc` rebuild-on-write, one atomic per multi-document write (ADR 0013) |
 | Indexes | Index descriptors inside the model descriptor, one B+Tree per index with key `enc(fields) ++ _id` and empty value; order-preserving encoding equal to `order::compare`; single-field, compound, unique (prefix probe); maintained in the same atomic operation as the document; arrays rejected; planner picks index scans; REPL `create-index`, `drop-index`, `indexes` (ADR 0014) |
-| Transactions | ACID, multi-document. Serializable through a database-level exclusive lock: `&mut Database` in process and `File::try_lock` on the database file across processes (`PagerError::Locked`); one `PageImages` WAL record per transaction, written at commit; a failed statement that staged a page dooms the transaction (`TransactionAborted`); DDL inside transactions; MVCC readers are the next concurrency step (ADR 0015) |
-| Networking            | Async `tokio` server (128 connections, statements in `spawn_blocking` over `Arc<tokio::sync::Mutex<Database>>`), custom binary protocol v1, blocking `std::net` client (ADR 0017, ADR 0018) |
-| Server                | Connection-scoped transactions (disconnect aborts, idle 30 s then `TxnLost`), lock wait 5 s (`LockTimeout`, retryable), batched streams holding the lock, stop with a final checkpoint, fatal `Poisoned` (ADR 0017) |
-| Wire protocol         | Version 1 frozen (ADR 0018): 12-byte LE header with `request_id` and `MORE`, `body_len` checked before allocating, positional typed bodies with ADR 0008 documents, stable `u16` error codes by category, `txn_state` in every `Error`; driver guide in `docs/guides/wire-protocol.md` |
+| Transactions | ACID, multi-document. Serializable through a database-level exclusive lock: `&mut Database` in process and `File::try_lock` on the database file across processes (`PagerError::Locked`); one `PageImages` WAL record per transaction, written at commit; a failed statement that staged a page dooms the transaction (`TransactionAborted`); DDL inside transactions; reads run on snapshots and never wait for the writer (ADR 0015, ADR 0019) |
+| Concurrency control | MVCC readers (ADR 0019, option C): an in-process WAL index over the existing WAL, one snapshot per autocommit read, read-only transactions (`BeginRead`), one writer. No cross-process readers and no `-shm` file (option A, rejected for now) |
+| Networking            | Async `tokio` server (128 connections, writes in `spawn_blocking` over `Arc<tokio::sync::Mutex<Database>>`, reads on snapshots without it), custom binary protocol v1, blocking `std::net` client (ADR 0017, ADR 0018, ADR 0019) |
+| Server                | Connection-scoped transactions (disconnect aborts, idle 30 s then `TxnLost`), lock wait 5 s for writes and `Begin` (`LockTimeout`, retryable), streams and reads on snapshots, snapshot age 60 s (`SnapshotTooOld`, retryable), stop with a final checkpoint (skipped after 5 s if a reader holds a snapshot), fatal `Poisoned` (ADR 0017, ADR 0019) |
+| Wire protocol         | Version 1 frozen (ADR 0018; amendment 2 adds `BeginRead` `0x43` and codes 407 to 409 within it): 12-byte LE header with `request_id` and `MORE`, `body_len` checked before allocating, positional typed bodies with ADR 0008 documents, stable `u16` error codes by category, `txn_state` in every `Error`; driver guide in `docs/guides/wire-protocol.md` |
 | Binaries              | `se-server` and `se-client` in `src/bin` (placeholder names, ADR 0017); the REPL (`storage-engine-rs`) stays as a test tool |
 | Vectors               | Dedicated vector tables (future)                      |
 | Page size             | 4 KiB default, stored in file header (ADR 0001)       |
@@ -201,18 +202,19 @@ ADRs are required for: owned data instead of references (5.1), any `unsafe`
 | Free pages | LIFO linked free list through the free pages (ADR 0003) |
 | Compaction | Live cells copied to a scratch buffer, then rewritten in logical order (ADR 0004) |
 | B+Tree node format | Leaf/internal/overflow page types over the slotted layout, stable root page id, right leaf links only, whole values in overflow chains, file header v2 with `catalog_root` (ADR 0005) |
-| WAL and recovery | Separate `<db>-wal` file, one record of full page images per operation or per transaction (`Pager::atomic`; B+Tree `create`/`put`/`delete` are one operation each; ADR 0015), redo only, no-steal/no-force, `lsn = base_lsn + WAL offset`, checkpoint past 4 MiB, on `sync()`, after recovery and on drop (ADR 0006, ADR 0005 amendment 5) |
+| WAL and recovery | Separate `<db>-wal` file, one record of full page images per operation or per transaction (`Pager::atomic`; B+Tree `create`/`put`/`delete` are one operation each; ADR 0015), redo only, no-steal/no-force, `lsn = base_lsn + WAL offset`, checkpoint past 4 MiB, on `sync()`, after recovery and on drop, deferred while a snapshot is behind the WAL end; the database file changes only at checkpoint and recovery, and a checkpoint copies from the WAL and resets it after the database fsync (ADR 0006 amendment 4, ADR 0005 amendment 5, ADR 0019) |
 | REPL storage | REPL data in a database file (`repl.db` by default) with the catalog at page 1; models are found by name (`create-model`, `drop-model`, `insert`, `replace` takes an id, `find`, `delete`, `scan`); `set`/`get` removed; in-memory store removed; writes are durable through the WAL (no checkpoint per write), `checkpoint` command, recovery reported on open, a `-wal` without its database is refused (`StaleWal`) |
-| Buffer pool | CLOCK page cache inside the pager, 1024 frames by default (`set_pool_capacity`, 0 = no cache), copy-out reads, committed pages written back on eviction or checkpoint, uncommitted pages stay in the op map (no-steal), `RefCell` until MVCC readers (ADR 0007, amendment 1) |
+| Buffer pool | CLOCK page cache inside the pager, 1024 frames by default (`set_pool_capacity`, 0 = no cache), copy-out reads, clean frames only with the LSN of their image (eviction never writes), readers fill it with the latest version, uncommitted pages stay in the op map (no-steal), shared behind a `Mutex` (ADR 0007, amendments 1 and 2; ADR 0019) |
 | Document format | Version byte + container (u32 len, u32 count, 15-byte entries, key area, value area), keys sorted, LE except UUID, 10 types, 16 MiB / depth 100 limits, eager parse then borrowed reads; `_id` UUID v7 as the 16-byte B+Tree key and inside the document (ADR 0008) |
 | JSON input | serde_json streaming visitor into DocumentBuilder, no tree; extended JSON ($uuid/$date/$binary/$float) is an opt-in mode for queries and REPL insert/replace, catalog stays plain; hand-written output (ADR 0009, amendment 1) |
 | Platforms | Target: Linux, macOS and Windows. Today the code is unix-only (`std::os::unix::fs::FileExt` in the pager and WAL; CI runs on Ubuntu only). New code must not add platform-specific code without a `shortcut:` comment and an entry in the cross-platform open decision below |
 
 ## 10. Open decisions
 
-- Concurrency control: MVCC readers (SQLite-WAL or LMDB style) are the next step
-  after Phase 11. Phases 9 and 11 use one database-level exclusive lock (ADR 0015,
-  ADR 0017).
+- Concurrency control, what remains: cross-process readers (a `-shm` style
+  wal-index, ADR 0019 option A), file header v3 with a checkpoint marker (ADR
+  0019, Q12), and multiple writers. Writes still use one database-level exclusive
+  lock (ADR 0015, ADR 0017).
 - Project name and license.
 - Cross-platform port: how to abstract positional file I/O (`read_exact_at`/
   `write_all_at` vs. Windows `seek_read`/`seek_write`), durable fsync on macOS

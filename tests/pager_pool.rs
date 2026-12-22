@@ -1,4 +1,4 @@
-//! Buffer pool behaviour seen through the pager (ADR 0007, step 2: write-through).
+//! Buffer pool behaviour seen through the pager (ADR 0007, ADR 0019: the WAL is the write-back store).
 
 use std::{
     fs::OpenOptions,
@@ -70,6 +70,7 @@ fn capacity_zero_reads_the_file_every_time() -> Result<()> {
     pager.set_pool_capacity(0)?;
     let id = new_page(&mut pager, 7)?;
     read(&pager, id)?;
+    pager.checkpoint()?; // reads prefer the WAL image (ADR 0019); make the file the source
     flip_byte(&path, id.offset(pager.page_size()) + 300)?;
     ensure!(matches!(
         read(&pager, id),
@@ -151,10 +152,11 @@ fn file_page(path: &Path, id: PageId) -> Result<Vec<u8>> {
 }
 
 #[test]
-fn commit_leaves_the_data_file_alone_until_write_back() -> Result<()> {
+fn commit_leaves_the_data_file_alone_until_checkpoint() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut pager, path) = open_pager(dir.path())?;
     let id = pager.allocate_page()?;
+    pager.checkpoint()?; // the file has no bytes for the page before this
     let before = file_page(&path, id)?;
     pager.write_page(id, &mut vec![7; PS])?;
     ensure!(file_page(&path, id)? == before, "commit must not pwrite");
@@ -168,18 +170,35 @@ fn commit_leaves_the_data_file_alone_until_write_back() -> Result<()> {
 }
 
 #[test]
-fn eviction_writes_the_dirty_page_back() -> Result<()> {
+fn eviction_never_writes_the_data_file() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut pager, path) = open_pager(dir.path())?;
-    pager.set_pool_capacity(2)?;
-    let first = new_page(&mut pager, 1)?;
-    for fill in 2..8 {
-        new_page(&mut pager, fill)?;
+    pager.set_pool_capacity(1)?;
+    let ids: Vec<PageId> = (1..=8u8)
+        .map(|fill| new_page(&mut pager, fill))
+        .collect::<Result<_>>()?;
+    ensure!(pager.pool_stats()?.evictions > 0, "the pool must evict");
+    ensure!(pager.pool_stats()?.write_backs == 0, "eviction wrote");
+    // The file is still the one `create` wrote: page 0 only.
+    ensure!(std::fs::metadata(&path)?.len() == u64::try_from(PS)?);
+
+    let mut want = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        ensure!(read(&pager, *id)?.get(100) == Some(&u8::try_from(i + 1)?));
     }
-    ensure!(
-        file_page(&path, first)? == read(&pager, first)?,
-        "the evicted page must be in the file"
-    );
+    for id in &ids {
+        want.push(read(&pager, *id)?);
+    }
+    let header = read(&pager, PageId::HEADER)?;
+    pager.checkpoint()?;
+    ensure!(pager.pool_stats()?.write_backs == 9, "pages 0..=8");
+    ensure!(file_page(&path, PageId::HEADER)? == header);
+    for (id, image) in ids.iter().zip(&want) {
+        ensure!(
+            file_page(&path, *id)? == *image,
+            "page {id} after checkpoint"
+        );
+    }
     Ok(())
 }
 

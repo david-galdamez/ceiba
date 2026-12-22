@@ -2,7 +2,7 @@
 //! and 14).
 //!
 //! `aggregate` plans the head `$match` (if any) like `find`, scans inside
-//! `Database::read_model`, and pushes each candidate document through the
+//! `ReadView::read_model`, and pushes each candidate document through the
 //! stages. `$match`, `$project`, `$skip` and `$limit` stream; `$count` blocks
 //! and emits from `finish`.
 //!
@@ -31,7 +31,7 @@ use super::path::FieldPath;
 use super::pipeline::{Direction as SortDirection, GroupId, GroupSpec, Pipeline, SortSpec, Stage};
 use super::plan::{IndexKeys, Plan};
 use super::{MAX_PIPELINE_STAGES, MAX_STAGE_BYTES, QueryError};
-use crate::catalog::Database;
+use crate::catalog::ReadSource;
 use crate::document::order::compare;
 use crate::document::{DocumentBuilder, DocumentError, DocumentRef, ObjectRef, Value};
 use crate::index::encode_value;
@@ -401,7 +401,7 @@ fn finish(
 /// or `Document` (a corrupt document, or an output over the size limit), or
 /// any error returned by `f`.
 pub fn aggregate(
-    db: &Database,
+    db: &impl ReadSource,
     model: &str,
     p: &Pipeline<'_>,
     f: impl FnMut(DocumentRef<'_>) -> Flow,
@@ -411,7 +411,7 @@ pub fn aggregate(
 
 /// [`aggregate`] with an explicit memory limit per blocking stage.
 fn run(
-    db: &Database,
+    db: &impl ReadSource,
     model: &str,
     p: &Pipeline<'_>,
     max_bytes: usize,
@@ -441,7 +441,7 @@ fn run(
 
     // Allowed owned buffer (ADR 0012): the reused value buffer of the scan.
     let mut buf = Vec::new();
-    db.read_model(model, |pager, m| {
+    db.read_view()?.read_model(model, |pager, m| {
         let mut keys = IndexKeys::new();
         let head = choose_head(stages, &m, &mut keys);
         if let Some(slot) = head.sort_at.and_then(|i| slots.get_mut(i)) {
@@ -474,12 +474,12 @@ fn run(
 /// # Errors
 /// `Catalog` (for example `ModelNotFound`) or `Engine`.
 pub fn explain_aggregate<R>(
-    db: &Database,
+    db: &impl ReadSource,
     model: &str,
     p: &Pipeline<'_>,
     f: impl FnOnce(&Plan<'_>) -> R,
 ) -> Result<R, QueryError> {
-    db.read_model(model, |_, m| {
+    db.read_view()?.read_model(model, |_, m| {
         let mut keys = IndexKeys::new();
         Ok(f(&choose_head(p.stages(), &m, &mut keys).plan))
     })
@@ -490,6 +490,7 @@ mod tests {
     use anyhow::{Context, ensure};
 
     use super::*;
+    use crate::catalog::Database;
     use crate::document::{Uuid, Value, json};
     use crate::query::parse_pipeline;
     use crate::storage::engine::Direction;
@@ -543,25 +544,26 @@ mod tests {
             Ok(ControlFlow::Continue(()))
         };
         let mut buf = Vec::new();
-        db.read_model("m", |pager, m| -> Result<(), QueryError> {
-            read_scan(
-                pager,
-                m,
-                Plan::CollectionScan,
-                Direction::Forward,
-                &mut buf,
-                &mut |bytes: &[u8]| {
-                    visited = visited.saturating_add(1);
-                    push(
-                        stages,
-                        slots,
-                        DocumentRef::parse(bytes)?,
-                        MAX_STAGE_BYTES,
-                        &mut sink,
-                    )
-                },
-            )
-        })?;
+        db.view()
+            .read_model("m", |pager, m| -> Result<(), QueryError> {
+                read_scan(
+                    pager,
+                    m,
+                    Plan::CollectionScan,
+                    Direction::Forward,
+                    &mut buf,
+                    &mut |bytes: &[u8]| {
+                        visited = visited.saturating_add(1);
+                        push(
+                            stages,
+                            slots,
+                            DocumentRef::parse(bytes)?,
+                            MAX_STAGE_BYTES,
+                            &mut sink,
+                        )
+                    },
+                )
+            })?;
         Ok((visited, emitted))
     }
 

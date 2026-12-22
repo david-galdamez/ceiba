@@ -8,7 +8,7 @@
 //! The cursor is a lending cursor (ADR 0005, option 7): [`Cursor::next_entry`]
 //! returns a [`LeafCell`] borrowed from the cursor's own leaf buffer, valid
 //! until the next call. It is therefore not an [`Iterator`]. The cursor holds
-//! `&Pager` for its whole life, so no `put` can run while it is alive, and a
+//! `&dyn PageRead` for its whole life, so no `put` can run while it is alive, and a
 //! value in an overflow chain is read with [`read_value`] and the same pager.
 //!
 //! The position is a *gap*: the boundary between two cells of the current
@@ -31,8 +31,8 @@ use crate::storage::btree::{
     node::{LeafCell, page_buffer},
     tree::{BTree, Crumb, MAX_TREE_HEIGHT, Path, Target},
 };
+use crate::storage::pager::read::PageRead;
 use crate::storage::pager::{
-    disk::Pager,
     page::{PageType, page_type},
     types::PageId,
 };
@@ -62,7 +62,7 @@ pub use crate::storage::engine::Direction;
 /// call returns `Ok(None)`.
 #[derive(Debug)]
 pub struct Cursor<'a> {
-    pager: &'a Pager,
+    pager: &'a dyn PageRead,
     direction: Direction,
     /// The bound at the far end of the scan: the upper bound going forward and
     /// the lower bound in reverse. The near bound is used only to seek.
@@ -99,7 +99,7 @@ impl BTree {
     ///   node, or the descent is deeper than the maximum height.
     pub fn range<'a>(
         self,
-        pager: &'a Pager,
+        pager: &'a dyn PageRead,
         lower: Bound<&'a [u8]>,
         upper: Bound<&'a [u8]>,
         direction: Direction,
@@ -239,9 +239,9 @@ impl Cursor<'_> {
 
     /// Counts a leaf read and fails if more leaves were read than the file has
     /// pages, which only a cycle in the leaf links or the tree can cause.
-    const fn count_leaf(&mut self, page: PageId) -> Result<(), BTreeError> {
+    fn count_leaf(&mut self, page: PageId) -> Result<(), BTreeError> {
         self.leaves = self.leaves.saturating_add(1);
-        if self.leaves > self.pager.page_count() {
+        if self.leaves > self.pager.header().page_count {
             return Err(BTreeError::CorruptTree {
                 page,
                 reason: "leaf chain is longer than the file",

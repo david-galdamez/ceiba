@@ -176,6 +176,8 @@ pub enum ParsedCommand<'a> {
     Verify,
     /// `begin`.
     Begin,
+    /// `begin-read`: a read-only transaction (the client only).
+    BeginRead,
     /// `commit`.
     Commit,
     /// `abort`.
@@ -505,6 +507,7 @@ fn from_clap(command: Command) -> Result<ParsedCommand<'static>, CliError> {
         Command::Indexes { model } => ParsedCommand::Indexes { model: own(model) },
         Command::Verify => ParsedCommand::Verify,
         Command::Begin => ParsedCommand::Begin,
+        Command::BeginRead => ParsedCommand::BeginRead,
         Command::Commit => ParsedCommand::Commit,
         Command::Abort => ParsedCommand::Abort,
         Command::Checkpoint => ParsedCommand::Checkpoint,

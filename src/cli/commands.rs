@@ -94,6 +94,9 @@ pub enum Command {
     Verify,
     /// Start a transaction: writes stay uncommitted until `commit`
     Begin,
+    /// Start a read-only transaction that sees one snapshot until `commit` or
+    /// `abort` (the client only)
+    BeginRead,
     /// Commit the open transaction as one durable operation
     Commit,
     /// Discard the open transaction and every write made in it
@@ -125,11 +128,12 @@ mod tests {
                 Some(Command::Abort)
             ]
         ));
+        assert!(matches!(parse("begin-read"), Ok(Command::BeginRead)));
     }
 
     #[test]
     fn transaction_commands_take_no_arguments() {
-        for word in ["begin", "commit", "abort"] {
+        for word in ["begin", "begin-read", "commit", "abort"] {
             assert!(Cmd::try_parse_from([word, "extra"]).is_err());
         }
     }

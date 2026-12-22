@@ -71,6 +71,22 @@ impl Client {
         self.call_ok(&Request::Begin)
     }
 
+    /// Opens a read-only transaction: the server pins one snapshot of the
+    /// database for this connection, so every read and stream until
+    /// [`Client::commit`] or [`Client::abort`] sees the same commits, and no
+    /// database lock is held (ADR 0019). A write or DDL statement gets
+    /// `ReadOnlyTransaction`, and a `Checkpoint` from any connection gets the
+    /// retryable `CheckpointBusy` while the snapshot lives. The server drops
+    /// the snapshot after the idle timeout (`TransactionTimedOut`) or the
+    /// maximum snapshot age (`SnapshotTooOld`); send [`Client::abort`] then.
+    ///
+    /// # Errors
+    /// Any error of [`Client::call`]; `Server` with `TransactionInProgress` or
+    /// `TransactionTimedOut` (send [`Client::abort`] first).
+    pub fn begin_read(&mut self) -> Result<(), ClientError> {
+        self.call_ok(&Request::BeginRead)
+    }
+
     /// Commits the open transaction as one durable record.
     ///
     /// # Errors
