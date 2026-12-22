@@ -64,6 +64,10 @@ use ceiba::storage::pager::types::{PageId, PageSize};
 use proptest::prelude::*;
 use tempfile::TempDir;
 
+#[path = "support/patch.rs"]
+mod patch;
+use patch::patch;
+
 /// Page sizes allowed by ADR 0001 that the tests cover: smallest, default, largest.
 const SIZES: [u32; 3] = [512, 4096, 65536];
 
@@ -127,15 +131,6 @@ fn page_with(size: usize, seed: u8) -> anyhow::Result<Vec<u8>> {
 /// Length of the file at `path` in bytes.
 fn file_len(path: &Path) -> anyhow::Result<u64> {
     Ok(fs::metadata(path)?.len())
-}
-
-/// Overwrites bytes of the file at `path`, starting at `offset`, without the
-/// pager. Used to simulate corruption.
-fn patch(path: &Path, offset: u64, bytes: &[u8]) -> anyhow::Result<()> {
-    use std::os::unix::fs::FileExt;
-    let file = OpenOptions::new().write(true).open(path)?;
-    file.write_all_at(bytes, offset)?;
-    Ok(())
 }
 
 /// XORs one byte of the file at `path` with `0xFF`.

@@ -21,7 +21,7 @@
 //! - A property test checks any sequence of frees and allocations against a
 //!   simple stack model.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -37,6 +37,10 @@ use ceiba::storage::pager::types::{PageId, PageSize};
 use proptest::prelude::*;
 use proptest::sample::Index;
 use tempfile::TempDir;
+
+#[path = "support/patch.rs"]
+mod patch;
+use patch::patch;
 
 /// Page sizes allowed by ADR 0001 that the tests cover: smallest, default, largest.
 const SIZES: [u32; 3] = [512, 4096, 65536];
@@ -107,17 +111,6 @@ fn file_offset(id: u32, offset: usize) -> anyhow::Result<u64> {
         .checked_mul(512)
         .and_then(|start| start.checked_add(u64::try_from(offset).ok()?))
         .context("offset overflow")
-}
-
-/// Overwrites bytes of the file at `path`, starting at `offset`, without the
-/// pager. Used to simulate corruption. The caller must have dropped or synced
-/// the pager first, so the WAL is empty and recovery cannot repair the
-/// tampering.
-fn patch(path: &Path, offset: u64, bytes: &[u8]) -> anyhow::Result<()> {
-    use std::os::unix::fs::FileExt;
-    let file = OpenOptions::new().write(true).open(path)?;
-    file.write_all_at(bytes, offset)?;
-    Ok(())
 }
 
 /// Reads 512-byte page `id` straight from the file, without the pager.

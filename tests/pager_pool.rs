@@ -1,12 +1,8 @@
 //! Buffer pool behaviour seen through the pager (ADR 0007, ADR 0019: the WAL is the write-back store).
 
-use std::{
-    fs::OpenOptions,
-    os::unix::fs::FileExt,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ceiba::storage::btree::{BTree, verify_tree};
 use ceiba::storage::pager::{
     disk::{Pager, PagerOptions},
@@ -14,6 +10,10 @@ use ceiba::storage::pager::{
     types::{PageId, PageSize},
 };
 use ceiba::storage::wal::log::{SyncMode, wal_path};
+
+#[path = "support/patch.rs"]
+mod patch;
+use patch::patch;
 
 const PS: usize = 512;
 
@@ -43,12 +43,11 @@ fn read(pager: &Pager, id: PageId) -> Result<Vec<u8>> {
 }
 
 fn flip_byte(path: &Path, offset: u64) -> Result<()> {
-    let file = OpenOptions::new().read(true).write(true).open(path)?;
-    let mut b = [0u8; 1];
-    file.read_exact_at(&mut b, offset)?;
-    b[0] ^= 0xFF;
-    file.write_all_at(&b, offset)?;
-    Ok(())
+    let data = std::fs::read(path)?;
+    let byte = data
+        .get(usize::try_from(offset)?)
+        .context("offset past the end")?;
+    patch(path, offset, &[byte ^ 0xFF])
 }
 
 #[test]
@@ -145,10 +144,13 @@ fn a_tiny_pool_keeps_every_page_correct() -> Result<()> {
 
 /// Raw bytes of page `id` in the data file.
 fn file_page(path: &Path, id: PageId) -> Result<Vec<u8>> {
-    let mut buf = vec![0u8; PS];
-    std::fs::File::open(path)?
-        .read_exact_at(&mut buf, id.offset(PageSize::new(u32::try_from(PS)?)?))?;
-    Ok(buf)
+    let data = std::fs::read(path)?;
+    let start = usize::try_from(id.offset(PageSize::new(u32::try_from(PS)?)?))?;
+    let page = data
+        .get(start..)
+        .and_then(|rest| rest.get(..PS))
+        .context("page past the end of the file")?;
+    Ok(page.to_vec())
 }
 
 #[test]

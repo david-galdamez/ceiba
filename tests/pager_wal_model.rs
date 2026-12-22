@@ -8,8 +8,6 @@
 //! a checkpoint empties the index.
 
 use std::collections::HashMap;
-use std::fs::OpenOptions;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
@@ -17,6 +15,10 @@ use ceiba::storage::pager::disk::{Pager, PagerOptions};
 use ceiba::storage::pager::types::{PageId, PageSize};
 use proptest::prelude::*;
 use proptest::sample::Index;
+
+#[path = "support/patch.rs"]
+mod patch;
+use patch::patch;
 
 const PS: usize = 512;
 
@@ -178,8 +180,7 @@ fn read_after_commit_with_no_pool_comes_from_the_wal() -> Result<()> {
     ensure!(pager.wal_index_len()? >= 1);
 
     // Ruin the page in the database file (capacity 0 wrote it through).
-    let file = OpenOptions::new().write(true).open(&path)?;
-    file.write_all_at(&vec![0xEEu8; PS], id.offset(PageSize::new(512)?))?;
+    patch(&path, id.offset(PageSize::new(512)?), &vec![0xEEu8; PS])?;
 
     let mut buf = vec![0u8; PS];
     pager.read_page(id, &mut buf)?;
