@@ -1,0 +1,57 @@
+# Phase 13: macOS and Windows
+
+Status: in progress. ADRs 0021 (files, durability and locking) and 0022
+(`getrandom`) are accepted. Each step below is one commit on
+`feat/cross-platform`, in order. Step 7 is two commits.
+
+Goal: Ceiba builds, and passes the same test suite, on Linux, macOS and Windows.
+CI runs the three on every push.
+
+## Non-goals
+
+- No change to the file format, the WAL format or the wire protocol.
+- No file header v3. Without it, durability after a power cut on Windows is not
+  proven (ADR 0021).
+- No power-cut tests on real or virtual hardware.
+- No installers or release binaries.
+- No `unsafe`.
+
+## Steps
+
+| Step | Change                                                                     | Status |
+|------|----------------------------------------------------------------------------|--------|
+| 0    | ADRs 0021 and 0022, and this file                                          | Done   |
+| 1    | macOS in CI, as a baseline before the code changes                         | To do  |
+| 2    | `src/storage/file_io.rs`: positional I/O in one module                     | To do  |
+| 3    | Skip the directory fsync on Windows                                        | To do  |
+| 4    | UUID randomness with `getrandom`                                           | To do  |
+| 5    | `ceiba-server` stops cleanly on Windows console events                     | To do  |
+| 6    | Test helpers that patch files without unix-only calls                      | To do  |
+| 7    | Tests read the file of an open database through the pager handle           | To do  |
+| 8    | Tests that change the file of an open database close it first              | To do  |
+| 9    | Tests for the Windows lock, closed sockets and deep documents              | To do  |
+| 10   | `.gitattributes`: LF line endings everywhere                               | To do  |
+| 11   | Windows in CI                                                              | To do  |
+| 12   | Close the phase: README, AGENTS.md, amendments to ADRs 0008, 0015 and 0017 | To do  |
+
+Steps 7 and 8 are the largest. Many tests read or change the database file while
+a pager has it open, and the Windows lock does not allow that. Their assertions
+must stay as strong as they are.
+
+## How Windows is checked
+
+There is no Windows machine. From Linux,
+`cargo clippy --all-targets --target x86_64-pc-windows-msvc` checks types and
+lints without linking. The tests run only in CI. Wine is not used, because its
+locks and flushes say nothing about NTFS.
+
+## Risks to watch
+
+- **Lost WAL on Windows** after a power cut (ADR 0021, consequences).
+- **Weaker tests.** Review steps 7 and 8 assertion by assertion.
+- **Slow release of the lock.** Windows may release it shortly after a killed
+  process ends. If CI shows that, the test retries, not the engine.
+- **Timing.** Some server tests have limits of 2 s, and CI machines with macOS and
+  Windows are slower.
+- **Stack size.** The main thread has 1 MiB on Windows by default, and documents
+  can nest 100 levels.

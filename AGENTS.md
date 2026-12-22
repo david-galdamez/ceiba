@@ -194,6 +194,7 @@ an accepted decision without the owner.
 | Transactions, locking, MVCC readers       | 0015, 0019                   |
 | Server, client, wire protocol (v1 frozen) | 0017, 0018, 0019             |
 | Project and binary names                  | 0020                         |
+| Platforms: files, durability, randomness  | 0021, 0022                   |
 
 Not covered by an ADR:
 
