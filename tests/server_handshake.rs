@@ -183,6 +183,42 @@ fn too_many_connections() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A refused client that already sent its `Hello` must still read the reason.
+///
+/// The server writes the error and closes the socket without reading the
+/// `Hello`. Closing a socket with unread bytes makes the OS send a reset, and
+/// on Windows a reset can destroy a reply the client has not read yet. This
+/// test never retries a cut before the reply is read.
+///
+/// The `Hello` may arrive before or after the server closes. If the reset
+/// came first, sending can fail with a reset or a broken pipe. That alone does
+/// not lose the reply, so a cut while sending is tolerated, but the reply must
+/// still be read. Half of the tries wait a few ms between the send and the
+/// read, so the reset has time to arrive before the client reads.
+#[test]
+fn a_refused_client_that_already_sent_hello_gets_the_reason() -> anyhow::Result<()> {
+    let server = TestServer::start(|c| c.max_connections = 1)?;
+    let mut first = server.connected()?;
+    for attempt in 0..200_u32 {
+        let mut w = server.client()?;
+        match w.hello(1) {
+            Ok(()) => {}
+            Err(e) if is_cut(&e) => {}
+            Err(e) => return Err(e.context(format!("try {attempt}: sending the Hello"))),
+        }
+        if attempt % 2 == 1 {
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        expect_error(&mut w, 0, ErrorCode::TooManyConnections)
+            .with_context(|| format!("try {attempt}: the reply was lost before it was read"))?;
+        w.expect_closed()
+            .with_context(|| format!("try {attempt}: the server did not close"))?;
+    }
+    first.send(9, &Request::Ping)?;
+    ensure!(first.recv()?.header.opcode == response_opcode::PONG);
+    Ok(())
+}
+
 /// The permit of a closed connection frees when the server notices the
 /// close, so retry until a handshake works.
 ///
