@@ -8,7 +8,7 @@ full document database: MongoDB-style JSON-like documents, collections with
 validation, secondary indexes, ACID transactions, a binary TCP protocol, and
 eventually vector tables for similarity search.
 
-> **Status:** Phases 0 to 12 are done: an on-disk pager with a buffer pool, a
+> **Status:** Phases 0 to 13 are done: an on-disk pager with a buffer pool, a
 > persistent B+Tree behind a `StorageEngine` trait, a write-ahead log that makes
 > every B+Tree operation atomic and durable across crashes, a binary document
 > format with a UUID v7 `_id` and JSON input and output, a catalog of models with
@@ -17,7 +17,8 @@ eventually vector tables for similarity search.
 > with index scans in queries), multi-document ACID transactions, and an async
 > TCP server with a binary protocol, a client library and a client binary. Readers
 > run on snapshots next to the single writer (Phase 12). Tested through a REPL
-> and over the network. Nothing here is production-ready.
+> and over the network, on Linux, macOS and Windows (Phase 13). Nothing here is
+> production-ready.
 
 ---
 
@@ -191,6 +192,19 @@ which commits on `Ok` and aborts on `Err`.
   that opens the same file gets an error that says it is in use. The lock is
   advisory on unix and mandatory on Windows.
 
+## Platforms
+
+Ceiba runs on Linux, macOS and Windows. CI runs the format check, clippy and
+all tests on the three platforms (ADR 0021, ADR 0022).
+
+- **Durability on Windows.** Durability after a power cut is not proven on
+  Windows. Ceiba does not fsync the directory there, so a power cut can lose the
+  name of a new WAL file (ADR 0021). No power-cut tests run on real or virtual
+  hardware.
+- **Other programs on Windows.** The lock on the database file is mandatory
+  there. Other programs, backup tools included, cannot read the database file
+  while it is open.
+
 ## Architecture
 
 ```
@@ -245,7 +259,7 @@ implementations (for example an LSM-Tree) can be tried later.
 | 10    | [Aggregation pipeline: $match, $project, $sort, $skip, $limit, $count, $group](docs/roadmap/phase-10-aggregation.md) | Done |
 | 11    | [Async TCP server (tokio), binary wire protocol, separate client binary](docs/roadmap/phase-11-server.md) | Done |
 | 12    | [MVCC readers: snapshot reads that do not block the single writer](docs/roadmap/phase-12-mvcc-readers.md) | Done        |
-| 13    | [macOS and Windows support, with the three platforms in CI](docs/roadmap/phase-13-cross-platform.md) | In progress |
+| 13    | [macOS and Windows support, with the three platforms in CI](docs/roadmap/phase-13-cross-platform.md) | Done        |
 | 14    | Extensive documentation: how Ceiba works and how to use it                | Future      |
 | 15    | Security (authentication, TLS) and backups                                | Future      |
 | 16    | Vector tables with an approximate nearest-neighbor index (e.g. HNSW)      | Future      |
@@ -436,6 +450,10 @@ stops accepting, gives each connection 10 s to finish its request, aborts the
 transactions that are still open, and checkpoints the WAL before it exits. If a
 reader still holds a snapshot after 5 s, the checkpoint is skipped. The WAL keeps
 the data, and the next start recovers it.
+
+On Windows, Ctrl-Break, closing the console and system shutdown stop the server
+too. After the last two, Windows ends the process within a few seconds, even if
+the shutdown is not done. The next start recovers the WAL.
 
 A client for another language can follow the
 [wire protocol guide](docs/guides/wire-protocol.md).

@@ -329,3 +329,15 @@ ADR 0019 adds snapshots. The decisions above stand. Two points change.
   snapshots and take no database lock (ADR 0017, amendment 2). Writes, DDL,
   `Begin` and `Checkpoint` still take it, as section 2 and section 9 say.
   `Verify` runs on a snapshot (ADR 0019, Q14).
+
+### Amendment 3: the file lock on Windows (2026-12-25, Phase 13)
+
+The decisions above stand. The lock of section 4 now works on every platform.
+
+- **Tested on Windows.** The standard library maps `File::try_lock` to
+  `LockFileEx` on Windows. `tests/pager_lock.rs` checks that another handle that
+  reads the open database file gets error 33 (`ERROR_LOCK_VIOLATION`), and that
+  the WAL file can still be read. CI runs the test on Windows.
+- **The open decision is closed.** Section 4 pointed to the cross-platform open
+  decision in AGENTS.md section 10. That decision is closed by ADR 0021, which
+  keeps the lock on the whole file.

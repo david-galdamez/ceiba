@@ -1,8 +1,8 @@
 # Phase 13: macOS and Windows
 
-Status: in progress. ADRs 0021 (files, durability and locking) and 0022
-(`getrandom`) are accepted. Each step below is one commit on
-`feat/cross-platform`, in order. Step 7 is two commits.
+Status: done. ADRs 0021 (files, durability and locking) and 0022
+(`getrandom`) are accepted. The steps below were done in order on
+`feat/cross-platform`. Most are one commit; steps 7, 8, 9 and 11 took more.
 
 Goal: Ceiba builds, and passes the same test suite, on Linux, macOS and Windows.
 CI runs the three on every push.
@@ -31,8 +31,8 @@ CI runs the three on every push.
 | 8    | Tests that change the file of an open database close it first              | Done   |
 | 9    | Tests for the Windows lock, closed sockets and deep documents              | Done   |
 | 10   | `.gitattributes`: LF line endings everywhere                               | Done   |
-| 11   | Windows in CI                                                              | To do  |
-| 12   | Close the phase: README, AGENTS.md, amendments to ADRs 0008, 0015 and 0017 | To do  |
+| 11   | Windows in CI                                                              | Done   |
+| 12   | Close the phase: README, AGENTS.md, amendments to ADRs 0008, 0015 and 0017 | Done   |
 
 Steps 7 and 8 are the largest. Many tests read or change the database file while
 a pager has it open, and the Windows lock does not allow that. Their assertions
@@ -45,8 +45,8 @@ was rewritten so that it does not change the file at all.
 
 There is no Windows machine. From Linux,
 `cargo clippy --all-targets --target x86_64-pc-windows-msvc` checks types and
-lints without linking. The tests run only in CI. Wine is not used, because its
-locks and flushes say nothing about NTFS.
+lints without linking. The Windows tests run only in CI (step 11). Wine is not
+used, because its locks and flushes say nothing about NTFS.
 
 ## Risks to watch
 
@@ -60,8 +60,11 @@ locks and flushes say nothing about NTFS.
   can nest 100 levels. Measured on Linux in debug, documents at the limit work
   with a 512 KiB stack and overflow with 256 KiB in the binaries. A test runs
   them on a 1 MiB stack.
-- **Lost rejections on Windows** *(not verified)*: when the server refuses a
-  connection while bytes of the client are still unread, closing the socket
-  resets it, and Windows may drop the reply before the client reads it. The
-  client would see a closed connection instead of `TooManyConnections`. Decide
-  with the CI results of step 11.
+- **Lost rejections on Windows:** when the server refuses a connection while
+  bytes of the client are still unread, closing the socket resets it, and
+  Windows may drop the reply before the client reads it. The client would see a
+  closed connection instead of `TooManyConnections`. The test
+  `a_refused_client_that_already_sent_hello_gets_the_reason` (in
+  `tests/server_handshake.rs`) checks this with 200 refused clients in a row
+  over loopback. No reply was lost on the Windows CI. It does not prove the same
+  for real networks.

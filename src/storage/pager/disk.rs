@@ -1459,8 +1459,7 @@ fn stage_image(op: &mut OpState, id: PageId, image: &[u8]) {
 ///
 /// shortcut: advisory on unix (only cooperating lockers are stopped, raw
 /// reads still work), mandatory on Windows (it would block raw reads of the
-/// file). See ADR 0015 (section 4) and the cross-platform open decision in
-/// CLAUDE.md.
+/// file). See ADR 0015 (section 4) and ADR 0021.
 fn lock_exclusive(file: &File) -> Result<(), PagerError> {
     match file.try_lock() {
         Ok(()) => Ok(()),

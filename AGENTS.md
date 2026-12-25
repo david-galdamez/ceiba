@@ -200,9 +200,12 @@ Not covered by an ADR:
 
 - Vectors will live in dedicated vector tables (future phase).
 - The REPL (`ceiba-repl`) stays as a test tool.
-- Target platforms are Linux, macOS and Windows, but today the code is
-  unix-only. New code must not add platform-specific code without a `shortcut:`
-  comment and an entry in the cross-platform open decision below.
+- Target platforms are Linux, macOS and Windows. The code runs and is tested on
+  all three in CI. Platform-specific code stays in small places:
+  `src/storage/file_io.rs`, `sync_parent_dir` in
+  `src/storage/pager/disk.rs`, and the stop signals in
+  `src/bin/ceiba-server.rs`. New platform-specific code needs a `shortcut:`
+  comment or an ADR (ADR 0021).
 
 ## 10. Open decisions
 
@@ -211,12 +214,6 @@ Not covered by an ADR:
   0019, Q12), and multiple writers. Writes still use one database-level exclusive
   lock (ADR 0015, ADR 0017).
 - License.
-- Cross-platform port: how to abstract positional file I/O (`read_exact_at`/
-  `write_all_at` vs. Windows `seek_read`/`seek_write`), durable fsync on macOS
-  (`F_FULLFSYNC`), OS randomness for UUIDs (`/dev/urandom` today), and adding
-  macOS and Windows to CI. Find the unix-only code with
-  `grep -rn "unix\|urandom" src tests`.
-  File lock: `File::try_lock` in `lock_exclusive` (`src/storage/pager/disk.rs`)
-  is advisory on unix and mandatory on Windows, where other handles cannot
-  read or write the locked file, so a backup tool cannot read the database
-  while the engine has it open. The Windows port must keep this lock.
+- File header v3 also closes the Windows gap of a lost WAL name after a power
+  cut (ADR 0021). Until then, durability after a power cut on Windows is not
+  proven.

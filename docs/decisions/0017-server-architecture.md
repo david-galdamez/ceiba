@@ -455,3 +455,17 @@ a. **Binaries.** The server binary is `ceiba-server` and the client binary is
 b. **Default file.** `ceiba-server --db` defaults to `ceiba.db`.
 c. **Protocol magic.** The `Hello` magic is `CEIB`. Section 8 calls `STNP` a
    placeholder; it was replaced when the project got its name.
+
+### Amendment 4: stop signals on Windows (2026-12-25, Phase 13)
+
+The decisions above stand. The stop signals of section 6 now cover Windows.
+
+a. **Console events.** `src/bin/ceiba-server.rs` stops on Ctrl-C, Ctrl-Break,
+   the console window closing, and the system shutting down. This replaces the
+   shortcut in section 6 that said Windows gets Ctrl-C only. That shortcut
+   pointed to the cross-platform item of AGENTS.md section 10, now closed.
+b. **Cut short.** After the last two events, Windows ends the process within a
+   few seconds, even if the shutdown is not done. The deadlines of section 6 are
+   longer than that, so the final checkpoint may not run. Nothing committed is
+   lost: the next open recovers the WAL (ADR 0006).
+c. **SIGTERM** stays under `cfg(unix)`, as in section 6.
