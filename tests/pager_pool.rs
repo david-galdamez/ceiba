@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use ceiba::storage::btree::{BTree, verify_tree};
 use ceiba::storage::pager::{
     disk::{Pager, PagerOptions},
@@ -13,10 +13,7 @@ use ceiba::storage::wal::log::{SyncMode, wal_path};
 
 #[path = "support/image.rs"]
 mod image;
-#[path = "support/patch.rs"]
-mod patch;
 use image::image;
-use patch::patch;
 
 const PS: usize = 512;
 
@@ -43,55 +40,6 @@ fn read(pager: &Pager, id: PageId) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; PS];
     pager.read_page(id, &mut buf)?;
     Ok(buf)
-}
-
-fn flip_byte(path: &Path, offset: u64) -> Result<()> {
-    let data = std::fs::read(path)?;
-    let byte = data
-        .get(usize::try_from(offset)?)
-        .context("offset past the end")?;
-    patch(path, offset, &[byte ^ 0xFF])
-}
-
-#[test]
-fn a_cached_page_is_served_without_touching_the_file() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (mut pager, path) = open_pager(dir.path())?;
-    let id = new_page(&mut pager, 7)?;
-    let before = read(&pager, id)?;
-    pager.checkpoint()?; // write-back: the file only has the page after this
-    flip_byte(&path, id.offset(pager.page_size()) + 300)?;
-    ensure!(read(&pager, id)? == before, "hit must not read the file");
-    Ok(())
-}
-
-#[test]
-fn capacity_zero_reads_the_file_every_time() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (mut pager, path) = open_pager(dir.path())?;
-    pager.set_pool_capacity(0)?;
-    let id = new_page(&mut pager, 7)?;
-    read(&pager, id)?;
-    pager.checkpoint()?; // reads prefer the WAL image (ADR 0019); make the file the source
-    flip_byte(&path, id.offset(pager.page_size()) + 300)?;
-    ensure!(matches!(
-        read(&pager, id),
-        Err(e) if e.downcast_ref::<PagerError>().is_some_and(|p| matches!(p, PagerError::Corrupted { .. }))
-    ));
-    Ok(())
-}
-
-#[test]
-fn set_pool_capacity_empties_the_pool() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (mut pager, path) = open_pager(dir.path())?;
-    let id = new_page(&mut pager, 7)?;
-    read(&pager, id)?;
-    pager.checkpoint()?; // write-back: the file only has the page after this
-    flip_byte(&path, id.offset(pager.page_size()) + 300)?;
-    pager.set_pool_capacity(8)?;
-    ensure!(read(&pager, id).is_err(), "pool must be empty after resize");
-    Ok(())
 }
 
 #[test]

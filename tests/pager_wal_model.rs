@@ -16,10 +16,6 @@ use ceiba::storage::pager::types::{PageId, PageSize};
 use proptest::prelude::*;
 use proptest::sample::Index;
 
-#[path = "support/patch.rs"]
-mod patch;
-use patch::patch;
-
 const PS: usize = 512;
 
 fn open_new(path: &Path, capacity: usize) -> Result<Pager> {
@@ -175,16 +171,27 @@ fn read_after_commit_with_no_pool_comes_from_the_wal() -> Result<()> {
     let path = dir.path().join("w.db");
     let mut pager = open_new(&path, 0)?;
     let id = pager.allocate_page()?;
-    let mut page = vec![7u8; PS];
-    pager.write_page(id, &mut page)?;
-    ensure!(pager.wal_index_len()? >= 1);
+    let offset = id.offset(PageSize::new(512)?);
 
-    // Ruin the page in the database file (capacity 0 wrote it through).
-    patch(&path, id.offset(PageSize::new(512)?), &vec![0xEEu8; PS])?;
+    // Version A goes to the file through a checkpoint.
+    let mut a = vec![7u8; PS];
+    pager.write_page(id, &mut a)?;
+    pager.checkpoint()?;
+
+    // Version B is only in the WAL.
+    let mut b = vec![9u8; PS];
+    pager.write_page(id, &mut b)?;
+    ensure!(pager.wal_index_len()? >= 1);
+    ensure!(a != b, "the two versions must differ");
+
+    // The file still holds A, so a read that returns B came from the WAL.
+    let mut in_file = vec![0u8; PS];
+    pager.read_file_at(&mut in_file, offset)?;
+    ensure!(in_file == a, "the file must still hold version A");
 
     let mut buf = vec![0u8; PS];
     pager.read_page(id, &mut buf)?;
-    ensure!(buf == page, "the read did not come from the WAL");
+    ensure!(buf == b, "the read did not come from the WAL");
     Ok(())
 }
 

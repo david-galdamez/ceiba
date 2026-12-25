@@ -2043,4 +2043,90 @@ mod tests {
         ));
         Ok(())
     }
+
+    // ---- buffer pool: reads that must reach the file ----
+    //
+    // These tests flip a byte of a page while the pager is open, so they use
+    // the pager's own file handle. On Windows no other handle may write the
+    // file of an open database (ADR 0021).
+
+    /// A new pager with 512-byte pages and no fsync.
+    fn pool_pager(dir: &tempfile::TempDir) -> Result<Pager> {
+        let mut pager = Pager::create(
+            &dir.path().join("p.db"),
+            PagerOptions {
+                page_size: PageSize::new(u32::try_from(PS)?)?,
+            },
+        )?;
+        pager.set_sync_mode(SyncMode::Off);
+        Ok(pager)
+    }
+
+    /// Allocates a page and writes `fill` bytes into it.
+    fn new_page(pager: &mut Pager, fill: u8) -> Result<PageId> {
+        let id = pager.allocate_page()?;
+        put(pager, id, fill)?;
+        Ok(id)
+    }
+
+    fn read(pager: &Pager, id: PageId) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; PS];
+        pager.read_page(id, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// Flips the bits of one byte of the data file, at `offset` bytes into
+    /// page `id`, through the pager's own file handle.
+    fn flip_file_byte(pager: &Pager, id: PageId, offset: u64) -> Result<()> {
+        let at = id
+            .offset(pager.page_size())
+            .checked_add(offset)
+            .ok_or_else(|| anyhow::anyhow!("offset overflow"))?;
+        let mut byte = [0u8; 1];
+        read_exact_at(&pager.shared.file, &mut byte, at)?;
+        let [value] = byte;
+        write_all_at(&pager.shared.file, &[value ^ 0xFF], at)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_cached_page_is_served_without_touching_the_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut pager = pool_pager(&dir)?;
+        let id = new_page(&mut pager, 7)?;
+        let before = read(&pager, id)?;
+        pager.checkpoint()?; // write-back: the file only has the page after this
+        flip_file_byte(&pager, id, 300)?;
+        ensure!(read(&pager, id)? == before, "hit must not read the file");
+        Ok(())
+    }
+
+    #[test]
+    fn capacity_zero_reads_the_file_every_time() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut pager = pool_pager(&dir)?;
+        pager.set_pool_capacity(0)?;
+        let id = new_page(&mut pager, 7)?;
+        read(&pager, id)?;
+        pager.checkpoint()?; // reads prefer the WAL image (ADR 0019); make the file the source
+        flip_file_byte(&pager, id, 300)?;
+        ensure!(matches!(
+            read(&pager, id),
+            Err(e) if e.downcast_ref::<PagerError>().is_some_and(|p| matches!(p, PagerError::Corrupted { .. }))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn set_pool_capacity_empties_the_pool() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut pager = pool_pager(&dir)?;
+        let id = new_page(&mut pager, 7)?;
+        read(&pager, id)?;
+        pager.checkpoint()?; // write-back: the file only has the page after this
+        flip_file_byte(&pager, id, 300)?;
+        pager.set_pool_capacity(8)?;
+        ensure!(read(&pager, id).is_err(), "pool must be empty after resize");
+        Ok(())
+    }
 }

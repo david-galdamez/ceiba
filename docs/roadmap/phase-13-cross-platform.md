@@ -28,7 +28,7 @@ CI runs the three on every push.
 | 5    | `ceiba-server` stops cleanly on Windows console events                     | Done   |
 | 6    | Test helpers that patch files without unix-only calls                      | Done   |
 | 7    | Tests read the file of an open database through the pager handle           | Done   |
-| 8    | Tests that change the file of an open database close it first              | To do  |
+| 8    | Tests that change the file of an open database close it first              | Done   |
 | 9    | Tests for the Windows lock, closed sockets and deep documents              | To do  |
 | 10   | `.gitattributes`: LF line endings everywhere                               | To do  |
 | 11   | Windows in CI                                                              | To do  |
@@ -36,7 +36,10 @@ CI runs the three on every push.
 
 Steps 7 and 8 are the largest. Many tests read or change the database file while
 a pager has it open, and the Windows lock does not allow that. Their assertions
-must stay as strong as they are.
+must stay as strong as they are. Four of the eight step 8 tests now close the
+database first. Three moved into the test module of `src/storage/pager/disk.rs`
+and write through the pager's own handle, because they need the pager open; one
+was rewritten so that it does not change the file at all.
 
 ## How Windows is checked
 
