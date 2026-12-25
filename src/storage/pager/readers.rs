@@ -55,7 +55,7 @@ impl ReaderRegistry {
 
     /// Returns true if no reader is registered.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.counts.is_empty()
     }
 }
