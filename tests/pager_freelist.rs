@@ -498,9 +498,14 @@ fn allocate_reports_a_head_with_a_bad_checksum() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 3)?;
     pager.free_page(PageId::new(3))?;
-    pager.set_pool_capacity(0)?; // the file is edited under a live pager
-    pager.checkpoint()?; // reads prefer the WAL image (ADR 0019); make the file the source
+    // Checkpoint so the file has the page, then drop the pager: an open file
+    // cannot be written through a second handle on Windows (ADR 0021). The
+    // explicit checkpoint keeps a failure visible, because drop ignores it.
+    pager.checkpoint()?;
+    drop(pager);
     patch(&path, file_offset(3, 100)?, &[0xFF])?;
+    // A new pager has an empty pool and an empty WAL, so reads go to the file.
+    let mut pager = Pager::open(&path)?;
     let before = image(&pager, &path)?;
 
     let err = allocate_err(&mut pager)?;
@@ -524,9 +529,14 @@ fn allocate_rejects_a_next_page_past_the_end() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 3)?;
     free_all(&mut pager, &[2, 3])?;
-    pager.set_pool_capacity(0)?; // the file is edited under a live pager
-    pager.checkpoint()?; // reads prefer the WAL image (ADR 0019); make the file the source
+    // Checkpoint so the file has the pages, then drop the pager: an open file
+    // cannot be written through a second handle on Windows (ADR 0021). The
+    // explicit checkpoint keeps a failure visible, because drop ignores it.
+    pager.checkpoint()?;
+    drop(pager);
     set_u32_and_restamp(&path, 3, OFF_NEXT_FREE, 99)?;
+    // A new pager has an empty pool and an empty WAL, so reads go to the file.
+    let mut pager = Pager::open(&path)?;
     let before = image(&pager, &path)?;
 
     let err = allocate_err(&mut pager)?;
@@ -657,9 +667,14 @@ fn verify_reports_a_page_with_a_bad_checksum() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 4)?;
     free_all(&mut pager, &[2, 3, 4])?;
-    pager.set_pool_capacity(0)?; // the file is edited under a live pager
-    pager.checkpoint()?; // reads prefer the WAL image (ADR 0019); make the file the source
+    // Checkpoint so the file has the pages, then drop the pager: an open file
+    // cannot be written through a second handle on Windows (ADR 0021). The
+    // explicit checkpoint keeps a failure visible, because drop ignores it.
+    pager.checkpoint()?;
+    drop(pager);
     patch(&path, file_offset(3, 100)?, &[0xFF])?;
+    // A new pager has an empty pool and an empty WAL, so reads go to the file.
+    let pager = Pager::open(&path)?;
 
     let err = verify_err(&pager)?;
     ensure!(

@@ -682,12 +682,16 @@ fn page_0_can_be_read() -> anyhow::Result<()> {
 fn reading_a_corrupted_page_reports_its_id() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 512, 2)?;
-    pager.set_pool_capacity(0)?; // a cached page would hide the corruption
     pager.write_page(PageId::new(2), &mut page_with(512, 7)?)?;
-    // The committed image is also in the WAL, and a read prefers it (ADR 0019).
-    // Checkpoint so the read goes to the file that is about to be corrupted.
+    // Checkpoint so the file has the page, and drop the pager (an open file
+    // cannot be written through a second handle on Windows, ADR 0021). The
+    // explicit checkpoint keeps a failure visible: drop ignores its error.
     pager.checkpoint()?;
+    drop(pager);
     flip_byte(&path, 1324)?; // byte 300 of page 2
+    // A new pager has an empty pool and an empty WAL, so the read goes to the
+    // damaged file.
+    let pager = Pager::open(&path)?;
     let mut buf = vec![0u8; 512];
     let err = pager
         .read_page(PageId::new(2), &mut buf)
