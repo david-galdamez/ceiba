@@ -30,7 +30,7 @@ CI runs the three on every push.
 | 7    | Tests read the file of an open database through the pager handle           | Done   |
 | 8    | Tests that change the file of an open database close it first              | Done   |
 | 9    | Tests for the Windows lock, closed sockets and deep documents              | Done   |
-| 10   | `.gitattributes`: LF line endings everywhere                               | To do  |
+| 10   | `.gitattributes`: LF line endings everywhere                               | Done   |
 | 11   | Windows in CI                                                              | To do  |
 | 12   | Close the phase: README, AGENTS.md, amendments to ADRs 0008, 0015 and 0017 | To do  |
 
