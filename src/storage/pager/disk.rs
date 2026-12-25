@@ -1378,6 +1378,22 @@ impl Pager {
         Ok(self.shared.index()?.latest(page_id).map(|entry| entry.lsn))
     }
 
+    /// Reads `buf.len()` bytes of the database file at `offset`, through the
+    /// pager's own file handle. It bypasses the buffer pool and the WAL, so it
+    /// shows what the file holds, not what a reader would see. It does not
+    /// touch the pool statistics and does not check for poison. An inspector
+    /// for tests: on Windows the file lock is mandatory (ADR 0021), so no other
+    /// handle can read the file while the pager is open.
+    ///
+    /// # Errors
+    ///
+    /// - [`PagerError::Io`] if the read fails, or with `UnexpectedEof` if the
+    ///   file is shorter than `offset + buf.len()`.
+    #[doc(hidden)]
+    pub fn read_file_at(&self, buf: &mut [u8], offset: u64) -> Result<(), PagerError> {
+        Ok(read_exact_at(&self.shared.file, buf, offset)?)
+    }
+
     /// Returns a copy of the buffer pool counters.
     ///
     /// # Errors
@@ -1622,6 +1638,54 @@ mod tests {
         Ok(())
     }
 
+    /// `read_file_at` shows the database file itself: the old bytes after a
+    /// commit, the new bytes after a checkpoint, and no pool traffic.
+    #[test]
+    fn read_file_at_sees_the_file_not_the_wal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut pager = Pager::create(&dir.path().join("p.db"), PagerOptions::default())?;
+        pager.set_checkpoint_threshold(u64::MAX);
+        let id = pager.allocate_page()?;
+        let size = pager.page_size().as_usize();
+        let mut old = vec![7u8; size];
+        pager.write_page(id, &mut old)?;
+        pager.checkpoint()?;
+        let offset = id.offset(pager.page_size());
+        let mut got = vec![0u8; size];
+        pager.read_file_at(&mut got, offset)?;
+        ensure!(got == old);
+
+        let mut new = vec![8u8; size];
+        pager.write_page(id, &mut new)?;
+        let stats = pager.pool_stats()?;
+        pager.read_file_at(&mut got, offset)?;
+        ensure!(got == old, "the commit is still only in the WAL");
+        ensure!(pager.pool_stats()? == stats, "the pool was not touched");
+
+        pager.checkpoint()?;
+        let stats = pager.pool_stats()?;
+        pager.read_file_at(&mut got, offset)?;
+        ensure!(got == new, "the checkpoint moved the page to the file");
+        ensure!(pager.pool_stats()? == stats, "the pool was not touched");
+        Ok(())
+    }
+
+    /// Reading past the end of the file is `UnexpectedEof`.
+    #[test]
+    fn read_file_at_past_the_end_is_unexpected_eof() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("p.db");
+        let pager = Pager::create(&path, PagerOptions::default())?;
+        let len = std::fs::metadata(&path)?.len();
+        let mut buf = [0u8; 8];
+        let result = pager.read_file_at(&mut buf, len);
+        ensure!(matches!(
+            result,
+            Err(PagerError::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+        Ok(())
+    }
+
     /// A poisoned pager must not checkpoint when dropped: its WAL may hold
     /// commits that never reached the database file.
     #[test]
@@ -1651,7 +1715,8 @@ mod tests {
         let id = pager.allocate_page()?;
         let mut page = vec![9u8; pager.page_size().as_usize()];
         pager.write_page(id, &mut page)?;
-        let file_before = std::fs::read(&path)?;
+        let mut file_before = vec![0u8; usize::try_from(std::fs::metadata(&path)?.len())?];
+        pager.read_file_at(&mut file_before, 0)?;
         pager.shared.poison();
         drop(pager);
         ensure!(
