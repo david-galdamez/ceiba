@@ -85,13 +85,21 @@ impl Wire {
         Ok(Frame { header, body })
     }
 
-    /// Checks that the server closed the connection (end of stream or reset).
+    /// Checks that the server closed the connection: end of stream, or a
+    /// reset or an abort (Windows can report either one for a cut connection).
     pub fn expect_closed(&mut self) -> anyhow::Result<()> {
         let mut byte = [0u8; 1];
         match self.stream.read(&mut byte) {
             Ok(0) => Ok(()),
             Ok(_) => bail!("expected the connection to close, got data"),
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                Ok(())
+            }
             Err(e) => Err(e).context("waiting for close"),
         }
     }

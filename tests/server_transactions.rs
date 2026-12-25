@@ -4,7 +4,8 @@
 //! connections doing transfers stay serializable. The server runs in process
 //! on a temporary database. Ordering waits on conditions, never on sleeps.
 
-use std::net::SocketAddr;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
@@ -15,7 +16,9 @@ use ceiba::catalog::Database;
 use ceiba::client::{Client, ClientConfig, ClientError};
 use ceiba::document::json::{JsonMode, parse_into_mode};
 use ceiba::document::{DocumentBuilder, DocumentRef, Uuid, Value};
-use ceiba::protocol::{ErrorCode, FindRequest, TxnState};
+use ceiba::protocol::{
+    BodyWriter, ErrorCode, FindRequest, FrameHeader, HEADER_LEN, Request, TxnState, response_opcode,
+};
 use ceiba::query::parse_json;
 use ceiba::server::{Server, ServerConfig, ServerHandle};
 use ceiba::storage::pager::disk::PagerOptions;
@@ -53,6 +56,27 @@ impl TestServer {
             ..ClientConfig::default()
         };
         Ok(Client::connect(self.addr()?, &config)?)
+    }
+
+    /// Whether the database lock is held right now.
+    fn is_locked(&self) -> anyhow::Result<bool> {
+        let db = self
+            .handle
+            .as_ref()
+            .and_then(ServerHandle::database)
+            .context("the server has stopped")?;
+        Ok(db.try_lock().is_err())
+    }
+
+    /// Whether no transaction is open on the database. The lock must be free.
+    fn no_transaction_open(&self) -> anyhow::Result<bool> {
+        let db = self
+            .handle
+            .as_ref()
+            .and_then(ServerHandle::database)
+            .context("the server has stopped")?;
+        let guard = db.try_lock().context("the lock is held")?;
+        Ok(!guard.in_transaction())
     }
 
     /// Waits until the database lock is free: a condition, not a sleep. Gives
@@ -215,6 +239,85 @@ fn a_disconnect_aborts_the_transaction() -> anyhow::Result<()> {
     let mut b = server.client()?;
     ensure!(count(&mut b, "m")? == 0, "the writes are gone");
     insert(&mut b, "m", r#"{"n":2}"#)?;
+    Ok(())
+}
+
+/// Sends one request on a raw socket (no `Client`, so a test can leave
+/// replies unread).
+fn raw_send(stream: &mut TcpStream, request_id: u32, request: &Request<'_>) -> anyhow::Result<()> {
+    let mut buf = vec![0u8; HEADER_LEN];
+    let opcode = request.encode(&mut BodyWriter::new(&mut buf))?;
+    let header = FrameHeader {
+        body_len: u32::try_from(buf.len().saturating_sub(HEADER_LEN))?,
+        opcode,
+        more: false,
+        request_id,
+    };
+    buf.get_mut(..HEADER_LEN)
+        .context("header space")?
+        .copy_from_slice(&header.encode());
+    stream.write_all(&buf)?;
+    Ok(stream.flush()?)
+}
+
+/// Reads one reply and checks its request id and opcode.
+fn raw_expect(stream: &mut TcpStream, request_id: u32, opcode: u8) -> anyhow::Result<()> {
+    let mut raw = [0u8; HEADER_LEN];
+    stream.read_exact(&mut raw)?;
+    let header = FrameHeader::decode(&raw)?;
+    let mut body = vec![0u8; usize::try_from(header.body_len)?];
+    stream.read_exact(&mut body)?;
+    ensure!(header.request_id == request_id, "request id");
+    ensure!(header.opcode == opcode, "opcode {:#04x}", header.opcode);
+    Ok(())
+}
+
+#[test]
+fn an_abrupt_cut_aborts_the_transaction_too() -> anyhow::Result<()> {
+    let server = TestServer::start(|_| {})?;
+    server.client()?.create_model("m", None)?;
+
+    let mut raw = TcpStream::connect(server.addr()?)?;
+    raw.set_read_timeout(Some(Duration::from_secs(10)))?;
+    raw_send(
+        &mut raw,
+        1,
+        &Request::Hello {
+            magic: *b"CEIB",
+            min_version: 1,
+            max_version: 1,
+            client: "cut-test",
+        },
+    )?;
+    raw_expect(&mut raw, 1, response_opcode::HELLO_OK)?;
+    raw_send(&mut raw, 2, &Request::Begin)?;
+    raw_expect(&mut raw, 2, response_opcode::OK)?;
+    let bytes = doc_with_id(Uuid::now_v7()?, r#"{"n":1}"#)?;
+    let doc = DocumentRef::parse(&bytes)?;
+    raw_send(&mut raw, 3, &Request::Insert { model: "m", doc })?;
+    raw_expect(&mut raw, 3, response_opcode::ID)?;
+    ensure!(server.is_locked()?, "the transaction holds the lock");
+
+    // Send one more request and leave without reading the reply. The reply
+    // must have arrived first (`peek` waits for it and consumes nothing), so
+    // closing the socket with unread data makes the operating system send a
+    // reset, not a clean end of stream.
+    raw_send(&mut raw, 4, &Request::Ping)?;
+    let mut probe = [0u8; 1];
+    ensure!(raw.peek(&mut probe)? == 1, "the reply never arrived");
+    drop(raw);
+
+    server.wait_until_unlocked()?;
+    // The server aborted the transaction itself, it did not just drop the
+    // lock (the next statement would abort a leaked one anyway).
+    ensure!(
+        server.no_transaction_open()?,
+        "the transaction is still open"
+    );
+    let mut b = server.client()?;
+    ensure!(count(&mut b, "m")? == 0, "the uncommitted write is gone");
+    insert(&mut b, "m", r#"{"n":2}"#)?;
+    ensure!(count(&mut b, "m")? == 1);
     Ok(())
 }
 
