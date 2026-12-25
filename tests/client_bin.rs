@@ -541,3 +541,84 @@ fn begin_read_holds_a_snapshot_and_refuses_writes() -> anyhow::Result<()> {
     ensure!(out.ends_with(want), "{out}");
     Ok(())
 }
+
+/// `{"a":{"a":...{}}}` with `levels` objects.
+fn nested_objects(levels: usize) -> String {
+    let inner = levels.saturating_sub(1);
+    format!("{}{{}}{}", "{\"a\":".repeat(inner), "}".repeat(inner))
+}
+
+/// `[[...[]]]` with `levels` arrays.
+fn nested_arrays(levels: usize) -> String {
+    format!("{}{}", "[".repeat(levels), "]".repeat(levels))
+}
+
+#[test]
+fn documents_at_the_depth_limit_match() -> anyhow::Result<()> {
+    // The root object is depth 1, so `d` holds `MAX_DEPTH - 1` levels and the
+    // whole document is at the limit.
+    let levels = ceiba::document::MAX_DEPTH.saturating_sub(1);
+    let object = nested_objects(levels);
+    let array = nested_arrays(levels);
+    // A schema of depth 99, the deepest the descriptor allows.
+    let schema = format!(
+        "{{\"type\":\"object\",\"properties\":{{\"d\":{}{{\"type\":\"object\"}}{}}}}}",
+        "{\"type\":\"object\",\"properties\":{\"a\":".repeat(48),
+        "}}".repeat(48)
+    );
+    // 24 `$and`/`$or` levels around `n` with a chain of `$not`: depth 100 for
+    // 50 of them, which keeps `$gt: 0`; 49 flip it.
+    let logic = |nots: usize| {
+        let mut open = String::new();
+        let mut close = String::new();
+        for level in 0..24 {
+            open.push_str(if level % 2 == 0 {
+                "{\"$and\":["
+            } else {
+                "{\"$or\":["
+            });
+            close.push_str("]}");
+        }
+        format!(
+            "{open}{{\"n\":{}{{\"$gt\":0}}{}}}{close}",
+            "{\"$not\":".repeat(nots),
+            "}".repeat(nots)
+        )
+    };
+    let lines = [
+        "create-model plain".to_owned(),
+        format!("create-model deep {schema}"),
+        format!("insert plain {{\"d\":{object},\"n\":5}}"),
+        format!("insert plain {{\"d\":{array},\"n\":-5}}"),
+        format!("insert deep {{\"d\":{object},\"n\":5}}"),
+        // Refused by the schema: `d` must be an object.
+        format!("insert deep {{\"d\":{array},\"n\":-5}}"),
+        "scan plain".to_owned(),
+        "scan deep".to_owned(),
+        format!("query plain {{\"d\":{object}}}"),
+        format!("query plain {{\"d\":{array}}}"),
+        format!("count deep {{\"d\":{object}}}"),
+        format!("count plain {}", logic(50)),
+        format!("query plain {}", logic(49)),
+        "exit".to_owned(),
+    ];
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let out = parity(&refs)?;
+    // Both programs print the deep documents, not just something.
+    for (d, n) in [(&object, 5), (&array, -5)] {
+        let doc = format!("\"d\":{d},\"n\":{n}}}");
+        ensure!(out.contains(&doc), "the output has no deep document");
+    }
+    ensure!(
+        out.matches(&format!("\"d\":{object},\"n\":5}}")).count() == 3,
+        "the object document: scan of `plain`, scan of `deep`, query of `plain`\n{out}"
+    );
+    ensure!(out.contains("does not match the schema at 'd'"), "{out}");
+    // The array document: scan and equality query of `plain`, and the query
+    // with the odd `$not` chain (the only one with a negative `n`).
+    ensure!(
+        out.matches(&format!("\"d\":{array},\"n\":-5}}")).count() == 3,
+        "the array document\n{out}"
+    );
+    Ok(())
+}

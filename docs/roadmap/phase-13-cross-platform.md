@@ -29,7 +29,7 @@ CI runs the three on every push.
 | 6    | Test helpers that patch files without unix-only calls                      | Done   |
 | 7    | Tests read the file of an open database through the pager handle           | Done   |
 | 8    | Tests that change the file of an open database close it first              | Done   |
-| 9    | Tests for the Windows lock, closed sockets and deep documents              | To do  |
+| 9    | Tests for the Windows lock, closed sockets and deep documents              | Done   |
 | 10   | `.gitattributes`: LF line endings everywhere                               | To do  |
 | 11   | Windows in CI                                                              | To do  |
 | 12   | Close the phase: README, AGENTS.md, amendments to ADRs 0008, 0015 and 0017 | To do  |
@@ -57,4 +57,11 @@ locks and flushes say nothing about NTFS.
 - **Timing.** Some server tests have limits of 2 s, and CI machines with macOS and
   Windows are slower.
 - **Stack size.** The main thread has 1 MiB on Windows by default, and documents
-  can nest 100 levels.
+  can nest 100 levels. Measured on Linux in debug, documents at the limit work
+  with a 512 KiB stack and overflow with 256 KiB in the binaries. A test runs
+  them on a 1 MiB stack.
+- **Lost rejections on Windows** *(not verified)*: when the server refuses a
+  connection while bytes of the client are still unread, closing the socket
+  resets it, and Windows may drop the reply before the client reads it. The
+  client would see a closed connection instead of `TooManyConnections`. Decide
+  with the CI results of step 11.
