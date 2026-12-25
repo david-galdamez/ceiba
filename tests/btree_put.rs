@@ -24,6 +24,8 @@
 mod build;
 #[path = "support/db.rs"]
 mod db;
+#[path = "support/image.rs"]
+mod image;
 #[path = "support/lookup.rs"]
 mod lookup;
 #[path = "support/shape.rs"]
@@ -31,10 +33,10 @@ mod shape;
 
 use build::{bulk_load, write_leaf};
 use db::{new_pager, page_size, temp_db};
+use image::image;
 use lookup::{ensure_missing, ensure_value, get};
 use shape::{blank, height, numbered_entries};
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use anyhow::{Context, bail, ensure};
 use ceiba::storage::btree::BTree;
@@ -79,10 +81,6 @@ fn leaf_of(pager: &Pager, root: PageId, key: &[u8]) -> anyhow::Result<PageId> {
             Err(_) => return Ok(id),
         }
     }
-}
-
-fn file_bytes(path: &Path) -> anyhow::Result<Vec<u8>> {
-    Ok(std::fs::read(path)?)
 }
 
 fn put_err(tree: BTree, pager: &mut Pager, key: &[u8], value: &[u8]) -> anyhow::Result<BTreeError> {
@@ -199,7 +197,7 @@ fn key_at_the_maximum_and_one_more() -> anyhow::Result<()> {
     ensure!(!tree.put(&mut pager, &key, b"v")?, "max key put");
     ensure_value(get(tree, &pager, &key)?.as_deref(), b"v", "max key")?;
 
-    let before = file_bytes(&path)?;
+    let before = image(&pager, &path)?;
     let too_long = vec![b'k'; max.checked_add(1).context("overflow")?];
     match put_err(tree, &mut pager, &too_long, b"v")? {
         BTreeError::KeyTooLarge { len, max: limit } => {
@@ -208,7 +206,10 @@ fn key_at_the_maximum_and_one_more() -> anyhow::Result<()> {
         }
         other => bail!("expected KeyTooLarge, got {other:?}"),
     }
-    ensure!(file_bytes(&path)? == before, "file changed by a failed put");
+    ensure!(
+        image(&pager, &path)? == before,
+        "file changed by a failed put"
+    );
     Ok(())
 }
 

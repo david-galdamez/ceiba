@@ -1,6 +1,9 @@
 //! Logged writes (ADR 0006, D4/D5/D7): `Pager::atomic`, autocommit,
 //! read-your-writes, deferred growth, page LSN stamping and commit.
 
+#[path = "support/image.rs"]
+mod image;
+
 use std::{fs, path::Path};
 
 use anyhow::{Result, anyhow, ensure};
@@ -13,6 +16,8 @@ use ceiba::storage::{
     },
     wal::{format::LogReader, log::wal_path},
 };
+
+use image::image;
 
 const PS: usize = 512;
 
@@ -54,7 +59,7 @@ fn failed_atomic_changes_nothing() -> Result<()> {
     pager.free_page(PageId::new(3))?;
 
     pager.checkpoint()?; // write-back: put the committed pages in the file first
-    let bytes = fs::read(&db)?;
+    let bytes = image(&pager, &db)?;
     let first_page = read(&pager, 1)?;
     let (count, free, wal_end) = (
         pager.page_count(),
@@ -72,7 +77,7 @@ fn failed_atomic_changes_nothing() -> Result<()> {
     });
     ensure!(result.is_err());
 
-    ensure!(fs::read(&db)? == bytes);
+    ensure!(image(&pager, &db)? == bytes);
     ensure!(pager.page_count() == count);
     ensure!(pager.free_page_count() == free);
     ensure!(pager.catalog_root().is_none());
@@ -82,7 +87,7 @@ fn failed_atomic_changes_nothing() -> Result<()> {
 
     drop(pager);
     let pager = Pager::open(&db)?;
-    ensure!(fs::read(&db)? == bytes);
+    ensure!(image(&pager, &db)? == bytes);
     ensure!(pager.page_count() == count && pager.free_page_count() == free);
     pager.verify_freelist()?;
     Ok(())
@@ -114,7 +119,7 @@ fn read_your_writes_and_files_untouched_until_commit() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("t.db");
     let mut pager = new_pager(dir.path(), 1)?;
-    let before = fs::read(&db)?;
+    let before = image(&pager, &db)?;
 
     pager.atomic(|p| -> Result<()> {
         let mut buf = page(7);
@@ -122,12 +127,12 @@ fn read_your_writes_and_files_untouched_until_commit() -> Result<()> {
         let mut got = vec![0u8; PS];
         p.read_page(PageId::new(1), &mut got)?;
         ensure!(got == buf);
-        ensure!(fs::read(&db)? == before, "nothing may reach the file yet");
+        ensure!(image(p, &db)? == before, "nothing may reach the file yet");
         Ok(())
     })?;
 
     pager.checkpoint()?; // write-back: commit alone leaves the file as it was
-    ensure!(fs::read(&db)? != before);
+    ensure!(image(&pager, &db)? != before);
     ensure!(read(&pager, 1)?.first() != Some(&0));
     Ok(())
 }
@@ -197,7 +202,7 @@ fn committed_op_survives_without_checkpoint() -> Result<()> {
     // Copy the files while the pager is alive: no checkpoint has run.
     let copy_dir = tempfile::tempdir()?;
     let copy = copy_dir.path().join("c.db");
-    fs::copy(&db, &copy)?;
+    fs::write(&copy, image(&pager, &db)?)?;
     fs::copy(wal_path(&db), wal_path(&copy))?;
     // Lose the applied pages and the grown tail.
     let mut bytes = fs::read(&copy)?;

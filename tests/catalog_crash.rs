@@ -14,6 +14,8 @@
 
 #[path = "support/db.rs"]
 mod db;
+#[path = "support/image.rs"]
+mod image;
 
 use std::fs;
 
@@ -23,6 +25,7 @@ use ceiba::document::{DocumentBuilder, Uuid};
 use ceiba::storage::wal::format::LogReader;
 use ceiba::storage::wal::log::wal_path;
 use db::{new_pager, temp_db};
+use image::image;
 
 const MODEL: &str = "people";
 const OPERATIONS: usize = 4;
@@ -80,7 +83,7 @@ fn fixture() -> Result<(Vec<u8>, Vec<u8>, Vec<usize>)> {
     db.engine_mut()
         .pager_mut()
         .set_checkpoint_threshold(u64::MAX);
-    let base = fs::read(&path)?;
+    let base = image(db.engine().pager(), &path)?;
 
     db.create_model(MODEL, None)?;
     db.insert(MODEL, doc_id(), &document()?)?;

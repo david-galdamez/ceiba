@@ -29,6 +29,8 @@ mod btree_check;
 mod build;
 #[path = "support/db.rs"]
 mod db;
+#[path = "support/image.rs"]
+mod image;
 #[path = "support/leaks.rs"]
 mod leaks;
 #[path = "support/lookup.rs"]
@@ -53,6 +55,7 @@ use ceiba::storage::pager::disk::Pager;
 use ceiba::storage::pager::error::PageError;
 use ceiba::storage::pager::types::PageId;
 use db::{PAGE_SIZE, new_pager, page_size, temp_db};
+use image::image;
 use leaks::ensure_no_leaks;
 use lookup::{ensure_missing, ensure_value, get};
 use proptest::prelude::*;
@@ -531,7 +534,7 @@ impl Chain3 {
     /// file bytes, the WAL end, the page count and the free page count.
     fn snapshot(&self) -> anyhow::Result<(Vec<u8>, u64, u32, u32)> {
         Ok((
-            std::fs::read(self.dir.path().join("test.db"))?,
+            image(&self.pager, &self.dir.path().join("test.db"))?,
             self.pager.wal().end(),
             self.pager.page_count(),
             self.pager.free_page_count(),

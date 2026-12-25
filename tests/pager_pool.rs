@@ -11,8 +11,11 @@ use ceiba::storage::pager::{
 };
 use ceiba::storage::wal::log::{SyncMode, wal_path};
 
+#[path = "support/image.rs"]
+mod image;
 #[path = "support/patch.rs"]
 mod patch;
+use image::image;
 use patch::patch;
 
 const PS: usize = 512;
@@ -142,32 +145,28 @@ fn a_tiny_pool_keeps_every_page_correct() -> Result<()> {
     Ok(())
 }
 
-/// Raw bytes of page `id` in the data file.
-fn file_page(path: &Path, id: PageId) -> Result<Vec<u8>> {
-    let data = std::fs::read(path)?;
-    let start = usize::try_from(id.offset(PageSize::new(u32::try_from(PS)?)?))?;
-    let page = data
-        .get(start..)
-        .and_then(|rest| rest.get(..PS))
-        .context("page past the end of the file")?;
-    Ok(page.to_vec())
+/// Raw bytes of page `id` in the data file, read through the pager's own handle.
+fn file_page(pager: &Pager, id: PageId) -> Result<Vec<u8>> {
+    let mut page = vec![0u8; PS];
+    pager.read_file_at(&mut page, id.offset(PageSize::new(u32::try_from(PS)?)?))?;
+    Ok(page)
 }
 
 #[test]
 fn commit_leaves_the_data_file_alone_until_checkpoint() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (mut pager, path) = open_pager(dir.path())?;
+    let (mut pager, _) = open_pager(dir.path())?;
     let id = pager.allocate_page()?;
     pager.checkpoint()?; // the file has no bytes for the page before this
-    let before = file_page(&path, id)?;
+    let before = file_page(&pager, id)?;
     pager.write_page(id, &mut vec![7; PS])?;
-    ensure!(file_page(&path, id)? == before, "commit must not pwrite");
+    ensure!(file_page(&pager, id)? == before, "commit must not pwrite");
     ensure!(
         read(&pager, id)?.get(100) == Some(&7),
         "reads see the commit"
     );
     pager.checkpoint()?;
-    ensure!(file_page(&path, id)? == read(&pager, id)?);
+    ensure!(file_page(&pager, id)? == read(&pager, id)?);
     Ok(())
 }
 
@@ -194,10 +193,10 @@ fn eviction_never_writes_the_data_file() -> Result<()> {
     let header = read(&pager, PageId::HEADER)?;
     pager.checkpoint()?;
     ensure!(pager.pool_stats()?.write_backs == 9, "pages 0..=8");
-    ensure!(file_page(&path, PageId::HEADER)? == header);
+    ensure!(file_page(&pager, PageId::HEADER)? == header);
     for (id, image) in ids.iter().zip(&want) {
         ensure!(
-            file_page(&path, *id)? == *image,
+            file_page(&pager, *id)? == *image,
             "page {id} after checkpoint"
         );
     }
@@ -214,7 +213,7 @@ fn a_copy_taken_right_after_a_checkpoint_is_complete() -> Result<()> {
     pager.checkpoint()?;
 
     let copy = dir.path().join("copy.db");
-    std::fs::copy(&path, &copy)?;
+    std::fs::write(&copy, image(&pager, &path)?)?;
     std::fs::copy(wal_path(&path), wal_path(&copy))?;
     let reopened = Pager::open(&copy)?;
     for id in ids {
