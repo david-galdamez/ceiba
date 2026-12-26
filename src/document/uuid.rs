@@ -4,7 +4,6 @@
 
 use std::{
     fmt,
-    io::Read,
     str::FromStr,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -65,7 +64,8 @@ impl Uuid {
         ]))
     }
 
-    /// A new v7 UUID from the system clock and `/dev/urandom`.
+    /// A new v7 UUID from the system clock and the random source of the
+    /// operating system (`getrandom`, ADR 0022).
     ///
     /// # Errors
     /// `Io` if the clock is before the Unix epoch or randomness cannot be
@@ -77,8 +77,7 @@ impl Uuid {
             .as_millis();
         let ms = u64::try_from(ms).map_err(|_| DocumentError::BadUuid)?;
         let mut rand = [0u8; 10];
-        // shortcut: unix-only randomness, replace when the cross-platform work happens
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut rand)?;
+        getrandom::fill(&mut rand).map_err(std::io::Error::from)?;
         Self::v7_from_parts(ms, rand)
     }
 

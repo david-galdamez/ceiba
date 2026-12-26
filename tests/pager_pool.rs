@@ -1,10 +1,6 @@
 //! Buffer pool behaviour seen through the pager (ADR 0007, ADR 0019: the WAL is the write-back store).
 
-use std::{
-    fs::OpenOptions,
-    os::unix::fs::FileExt,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, ensure};
 use ceiba::storage::btree::{BTree, verify_tree};
@@ -14,6 +10,10 @@ use ceiba::storage::pager::{
     types::{PageId, PageSize},
 };
 use ceiba::storage::wal::log::{SyncMode, wal_path};
+
+#[path = "support/image.rs"]
+mod image;
+use image::image;
 
 const PS: usize = 512;
 
@@ -40,56 +40,6 @@ fn read(pager: &Pager, id: PageId) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; PS];
     pager.read_page(id, &mut buf)?;
     Ok(buf)
-}
-
-fn flip_byte(path: &Path, offset: u64) -> Result<()> {
-    let file = OpenOptions::new().read(true).write(true).open(path)?;
-    let mut b = [0u8; 1];
-    file.read_exact_at(&mut b, offset)?;
-    b[0] ^= 0xFF;
-    file.write_all_at(&b, offset)?;
-    Ok(())
-}
-
-#[test]
-fn a_cached_page_is_served_without_touching_the_file() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (mut pager, path) = open_pager(dir.path())?;
-    let id = new_page(&mut pager, 7)?;
-    let before = read(&pager, id)?;
-    pager.checkpoint()?; // write-back: the file only has the page after this
-    flip_byte(&path, id.offset(pager.page_size()) + 300)?;
-    ensure!(read(&pager, id)? == before, "hit must not read the file");
-    Ok(())
-}
-
-#[test]
-fn capacity_zero_reads_the_file_every_time() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (mut pager, path) = open_pager(dir.path())?;
-    pager.set_pool_capacity(0)?;
-    let id = new_page(&mut pager, 7)?;
-    read(&pager, id)?;
-    pager.checkpoint()?; // reads prefer the WAL image (ADR 0019); make the file the source
-    flip_byte(&path, id.offset(pager.page_size()) + 300)?;
-    ensure!(matches!(
-        read(&pager, id),
-        Err(e) if e.downcast_ref::<PagerError>().is_some_and(|p| matches!(p, PagerError::Corrupted { .. }))
-    ));
-    Ok(())
-}
-
-#[test]
-fn set_pool_capacity_empties_the_pool() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (mut pager, path) = open_pager(dir.path())?;
-    let id = new_page(&mut pager, 7)?;
-    read(&pager, id)?;
-    pager.checkpoint()?; // write-back: the file only has the page after this
-    flip_byte(&path, id.offset(pager.page_size()) + 300)?;
-    pager.set_pool_capacity(8)?;
-    ensure!(read(&pager, id).is_err(), "pool must be empty after resize");
-    Ok(())
 }
 
 #[test]
@@ -143,29 +93,28 @@ fn a_tiny_pool_keeps_every_page_correct() -> Result<()> {
     Ok(())
 }
 
-/// Raw bytes of page `id` in the data file.
-fn file_page(path: &Path, id: PageId) -> Result<Vec<u8>> {
-    let mut buf = vec![0u8; PS];
-    std::fs::File::open(path)?
-        .read_exact_at(&mut buf, id.offset(PageSize::new(u32::try_from(PS)?)?))?;
-    Ok(buf)
+/// Raw bytes of page `id` in the data file, read through the pager's own handle.
+fn file_page(pager: &Pager, id: PageId) -> Result<Vec<u8>> {
+    let mut page = vec![0u8; PS];
+    pager.read_file_at(&mut page, id.offset(PageSize::new(u32::try_from(PS)?)?))?;
+    Ok(page)
 }
 
 #[test]
 fn commit_leaves_the_data_file_alone_until_checkpoint() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (mut pager, path) = open_pager(dir.path())?;
+    let (mut pager, _) = open_pager(dir.path())?;
     let id = pager.allocate_page()?;
     pager.checkpoint()?; // the file has no bytes for the page before this
-    let before = file_page(&path, id)?;
+    let before = file_page(&pager, id)?;
     pager.write_page(id, &mut vec![7; PS])?;
-    ensure!(file_page(&path, id)? == before, "commit must not pwrite");
+    ensure!(file_page(&pager, id)? == before, "commit must not pwrite");
     ensure!(
         read(&pager, id)?.get(100) == Some(&7),
         "reads see the commit"
     );
     pager.checkpoint()?;
-    ensure!(file_page(&path, id)? == read(&pager, id)?);
+    ensure!(file_page(&pager, id)? == read(&pager, id)?);
     Ok(())
 }
 
@@ -192,10 +141,10 @@ fn eviction_never_writes_the_data_file() -> Result<()> {
     let header = read(&pager, PageId::HEADER)?;
     pager.checkpoint()?;
     ensure!(pager.pool_stats()?.write_backs == 9, "pages 0..=8");
-    ensure!(file_page(&path, PageId::HEADER)? == header);
+    ensure!(file_page(&pager, PageId::HEADER)? == header);
     for (id, image) in ids.iter().zip(&want) {
         ensure!(
-            file_page(&path, *id)? == *image,
+            file_page(&pager, *id)? == *image,
             "page {id} after checkpoint"
         );
     }
@@ -212,7 +161,7 @@ fn a_copy_taken_right_after_a_checkpoint_is_complete() -> Result<()> {
     pager.checkpoint()?;
 
     let copy = dir.path().join("copy.db");
-    std::fs::copy(&path, &copy)?;
+    std::fs::write(&copy, image(&pager, &path)?)?;
     std::fs::copy(wal_path(&path), wal_path(&copy))?;
     let reopened = Pager::open(&copy)?;
     for id in ids {

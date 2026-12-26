@@ -33,6 +33,8 @@
 
 #[path = "support/db.rs"]
 mod db;
+#[path = "support/image.rs"]
+mod image;
 
 use std::fs;
 use std::ops::Bound;
@@ -50,6 +52,7 @@ use ceiba::storage::engine::{Direction, EngineCursor};
 use ceiba::storage::wal::format::LogReader;
 use ceiba::storage::wal::log::wal_path;
 use db::{PAGE_SIZE, new_pager, temp_db};
+use image::image;
 
 const MODEL: &str = "m";
 const DOCS: u16 = 24;
@@ -151,7 +154,7 @@ fn fixture(path: &Path) -> Result<Fixture> {
     db.engine_mut()
         .pager_mut()
         .set_checkpoint_threshold(u64::MAX);
-    let base = fs::read(path)?;
+    let base = image(db.engine().pager(), path)?;
 
     let mut snapshots = vec![state(&db)?];
     db.create_model(MODEL, None)?;

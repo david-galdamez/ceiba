@@ -56,3 +56,40 @@ fn refused_open_leaves_the_wal_untouched() -> Result<()> {
     ensure!(fs::read(&wal)? == before);
     Ok(())
 }
+
+/// What the lock blocks (ADR 0021). On Windows the lock is mandatory, so a
+/// second handle cannot read the contents of the database file while the
+/// pager is open. On unix it is advisory, and the read works. The WAL file is
+/// never locked, and the database file is readable again after the drop.
+#[test]
+fn the_lock_blocks_content_reads_of_the_database_file_on_windows_only() -> Result<()> {
+    // `ERROR_LOCK_VIOLATION`, the error `LockFileEx` gives to a read of a
+    // locked range. Any other error must fail the test.
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+
+    let (_dir, path) = temp_db()?;
+    drop(new_pager(&path)?);
+
+    let pager = Pager::open(&path)?;
+    match fs::read(&path) {
+        Ok(bytes) => {
+            ensure!(!cfg!(windows), "the lock should block the read on Windows");
+            ensure!(!bytes.is_empty(), "the database file is empty");
+        }
+        Err(e) => {
+            ensure!(cfg!(windows), "the read must work on unix: {e}");
+            ensure!(
+                e.raw_os_error() == Some(ERROR_LOCK_VIOLATION),
+                "expected ERROR_LOCK_VIOLATION, got {e}"
+            );
+        }
+    }
+    ensure!(
+        fs::read(wal_path(&path)).is_ok(),
+        "the WAL file is not locked"
+    );
+
+    drop(pager);
+    ensure!(!fs::read(&path)?.is_empty());
+    Ok(())
+}

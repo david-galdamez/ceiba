@@ -78,7 +78,8 @@ fn now_v7_is_distinct_and_current() -> anyhow::Result<()> {
         ensure!(u.version() == 7);
         ensure!((before..=after).contains(&u.timestamp_ms()));
         for v in ids.iter().skip(i + 1) {
-            ensure!(u != v);
+            // The random half differs, not only the timestamp.
+            ensure!(u.as_bytes()[8..] != v.as_bytes()[8..]);
         }
     }
     Ok(())

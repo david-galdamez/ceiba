@@ -44,6 +44,8 @@
 
 #[path = "support/db.rs"]
 mod db;
+#[path = "support/image.rs"]
+mod image;
 #[path = "support/lookup.rs"]
 mod lookup;
 #[path = "support/pages.rs"]
@@ -69,6 +71,7 @@ use ceiba::storage::wal::format::{LogReader, WalHeader};
 use ceiba::storage::wal::log::{SyncMode, wal_path};
 use ceiba::storage::wal::recovery::RecoveryReport;
 use db::{PAGE_SIZE, new_pager, page_size, temp_db};
+use image::image;
 use lookup::{ensure_missing, ensure_value, get};
 use pages::{overlay, page_at, torn};
 use shape::{height, numbered_entries};
@@ -146,7 +149,7 @@ fn probe_splits(pager: &mut Pager, tree: BTree, key: &[u8], value: &[u8]) -> Res
 
 fn snapshot(pager: &Pager, db: &Path, trees: &[(BTree, &Model)]) -> Result<Snapshot> {
     Ok(Snapshot {
-        db: fs::read(db)?,
+        db: image(pager, db)?,
         trees: trees.iter().map(|(t, m)| (*t, (*m).clone())).collect(),
         page_count: pager.page_count(),
         free_pages: pager.free_page_count(),
@@ -768,7 +771,7 @@ fn writes_after_recovering_a_torn_tail_survive() -> Result<()> {
 
         // Crash again: copy the files while the pager is alive.
         let copy = copy_dir.path().join("c.db");
-        fs::copy(&path, &copy)?;
+        fs::write(&copy, image(&pager, &path)?)?;
         fs::copy(wal_path(&path), wal_path(&copy))?;
         drop(pager);
 

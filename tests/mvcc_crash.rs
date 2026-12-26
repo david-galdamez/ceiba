@@ -6,6 +6,9 @@
 //! backfill recovers to the committed state, because the WAL is reset only
 //! after the database fsync.
 
+#[path = "support/image.rs"]
+mod image;
+
 use std::fs;
 use std::path::Path;
 
@@ -14,6 +17,7 @@ use ceiba::storage::pager::disk::{Pager, PagerOptions};
 use ceiba::storage::pager::types::{PageId, PageSize};
 use ceiba::storage::wal::format::HEADER_SIZE;
 use ceiba::storage::wal::log::{SyncMode, wal_path};
+use image::image;
 
 const PS: usize = 512;
 
@@ -51,8 +55,9 @@ fn commit_pages(pager: &mut Pager, count: u8) -> Result<u32> {
 }
 
 /// Copies the database and its WAL while the pager is alive (a crash image).
-fn copy_files(from: &Path, to: &Path) -> Result<()> {
-    fs::copy(from, to)?;
+/// The database bytes are read through the pager's own handle.
+fn copy_files(pager: &Pager, from: &Path, to: &Path) -> Result<()> {
+    fs::write(to, image(pager, from)?)?;
     fs::copy(wal_path(from), wal_path(to))?;
     Ok(())
 }
@@ -63,10 +68,10 @@ fn commits_leave_the_database_file_untouched_for_every_capacity() -> Result<()> 
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("w.db");
         let mut pager = new_pager(&path, frames)?;
-        let before = fs::read(&path)?;
+        let before = image(&pager, &path)?;
         commit_pages(&mut pager, 6)?;
         ensure!(
-            fs::read(&path)? == before,
+            image(&pager, &path)? == before,
             "frames {frames}: the file changed before a checkpoint"
         );
         ensure!(pager.pool_stats()?.write_backs == 0, "frames {frames}");
@@ -90,7 +95,7 @@ fn a_crash_after_commits_without_a_checkpoint_recovers_from_the_wal() -> Result<
         .collect::<Result<_>>()?;
 
     let copy = dir.path().join("crash.db");
-    copy_files(&path, &copy)?;
+    copy_files(&pager, &path, &copy)?;
     ensure!(
         fs::metadata(&copy)?.len() == u64::try_from(PS)?,
         "the crashed database is still page 0 only"
@@ -116,10 +121,10 @@ fn the_file_equals_the_checkpoint_state_with_a_pool_of_one_frame() -> Result<()>
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("w.db");
     let mut pager = new_pager(&path, 1)?;
-    let before = fs::read(&path)?;
+    let before = image(&pager, &path)?;
     let page_count = commit_pages(&mut pager, 20)?;
     ensure!(pager.pool_stats()?.evictions > 0, "the pool must evict");
-    ensure!(fs::read(&path)? == before, "eviction wrote the file");
+    ensure!(image(&pager, &path)? == before, "eviction wrote the file");
 
     let mut want = Vec::new();
     for id in 0..page_count {
@@ -127,7 +132,7 @@ fn the_file_equals_the_checkpoint_state_with_a_pool_of_one_frame() -> Result<()>
     }
     pager.checkpoint()?;
     ensure!(
-        fs::read(&path)? == want,
+        image(&pager, &path)? == want,
         "the file is not the committed pages"
     );
     ensure!(pager.pool_stats()?.write_backs == u64::from(page_count));
@@ -154,7 +159,7 @@ fn a_crash_in_the_middle_of_the_backfill_recovers_the_committed_state() -> Resul
     let total = usize::try_from(page_count)?;
     for k in 0..=total {
         for torn in [false, true] {
-            copy_files(&path, &crash)?;
+            copy_files(&pager, &path, &crash)?;
             let mut bytes = fs::read(&crash)?;
             bytes.resize(total * PS, 0);
             for (i, image) in want.iter().enumerate().take(k) {
@@ -229,7 +234,7 @@ fn a_crash_with_a_snapshot_open_and_a_checkpoint_deferred_recovers_the_last_comm
         );
 
         let crash = dir.path().join("crash.db");
-        copy_files(&path, &crash)?;
+        copy_files(&pager, &path, &crash)?;
         let recovered = Pager::open(&crash)?;
         ensure!(recovered.page_count() == 2, "frames {frames}");
         ensure!(

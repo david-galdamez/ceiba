@@ -1,7 +1,7 @@
 //! Recovery on open (ADR 0006, "Recovery"): hand-built WALs replayed by
 //! `Pager::open`.
 
-use std::{fs, os::unix::fs::FileExt, path::Path};
+use std::{fs, path::Path};
 
 use anyhow::{Result, ensure};
 use ceiba::storage::{
@@ -19,6 +19,10 @@ use ceiba::storage::{
         recovery::RecoveryReport,
     },
 };
+
+#[path = "support/patch.rs"]
+mod patch;
+use patch::patch;
 
 const PS: usize = 512;
 const _: () = assert!(HEADER_SIZE == 32);
@@ -126,10 +130,7 @@ fn torn_page_zero_is_repaired_from_its_image() -> Result<()> {
     let path = dir.path().join("t.db");
     new_db(&path)?;
     append(&path, &[(0, hdr(1))])?;
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&path)?
-        .write_all_at(&[0xAB; 200], 0)?;
+    patch(&path, 0, &[0xAB; 200])?;
     ensure!(Pager::open(&path).is_ok());
     Ok(())
 }
@@ -139,10 +140,7 @@ fn corrupt_wal_header_refuses_to_open() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("t.db");
     new_db(&path)?;
-    fs::OpenOptions::new()
-        .write(true)
-        .open(wal_path(&path))?
-        .write_all_at(&[0xFF; 4], 12)?;
+    patch(&wal_path(&path), 12, &[0xFF; 4])?;
     ensure!(matches!(
         Pager::open(&path),
         Err(PagerError::Wal(WalError::CorruptHeader))
@@ -161,10 +159,7 @@ fn wal_page_size_mismatch_is_reported() -> Result<()> {
         base_lsn: 0,
     }
     .encode(&mut buf)?;
-    fs::OpenOptions::new()
-        .write(true)
-        .open(wal_path(&path))?
-        .write_all_at(&buf, 0)?;
+    patch(&wal_path(&path), 0, &buf)?;
     ensure!(matches!(
         Pager::open(&path),
         Err(PagerError::Wal(WalError::PageSizeMismatch {
@@ -224,10 +219,7 @@ fn torn_page_zero_does_not_truncate_the_file() -> Result<()> {
     *torn
         .get_mut(PS - 1)
         .ok_or_else(|| anyhow::anyhow!("short page"))? ^= 0xFF;
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&path)?
-        .write_all_at(&torn, 0)?;
+    patch(&path, 0, &torn)?;
 
     ensure!(Pager::open(&path).is_err());
     ensure!(
@@ -254,10 +246,7 @@ fn crashed_checkpoint_reset_replays_nothing() -> Result<()> {
     }
     .encode(&mut buf)?;
     drop(wal);
-    fs::OpenOptions::new()
-        .write(true)
-        .open(wal_path(&path))?
-        .write_all_at(&buf, 0)?;
+    patch(&wal_path(&path), 0, &buf)?;
 
     let pager = Pager::open(&path)?;
     ensure!(pager.recovery_report() == RecoveryReport::default());

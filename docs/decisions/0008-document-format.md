@@ -173,6 +173,10 @@ Windows. Today the pager and the WAL are also unix-only
 happens this must be replaced too, with the `getrandom` crate (dependency
 ADR) or a `cfg(windows)` path.
 
+Amendment (2026-12-25, ADR 0022): `/dev/urandom` is replaced by the `getrandom`
+crate on every platform, and the `shortcut:` note is gone. The pager and the WAL
+are no longer unix-only either (ADR 0021).
+
 ### 10. JSON (Q13)
 
 - **`serde_json`**: builds an owned `Value` tree and then converts it, two

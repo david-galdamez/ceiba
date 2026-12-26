@@ -14,6 +14,8 @@
 
 #[path = "support/db.rs"]
 mod db;
+#[path = "support/image.rs"]
+mod image;
 #[path = "support/shape.rs"]
 mod shape;
 
@@ -29,6 +31,7 @@ use ceiba::storage::btree::{BTree, verify_file};
 use ceiba::storage::pager::disk::Pager;
 use ceiba::storage::wal::{format::LogReader, log::wal_path};
 use db::{new_pager, page_size, temp_db};
+use image::image;
 use shape::{blank, height, numbered_entries};
 use tempfile::TempDir;
 
@@ -206,7 +209,7 @@ fn operations_are_recovered_from_the_wal_alone() -> anyhow::Result<()> {
     // lose everything the database file got after its first page.
     let copy_dir = tempfile::tempdir()?;
     let copy = copy_dir.path().join("copy.db");
-    fs::copy(&run.db, &copy)?;
+    fs::write(&copy, image(&run.pager, &run.db)?)?;
     fs::copy(wal_path(&run.db), wal_path(&copy))?;
     let mut bytes = fs::read(&copy)?;
     bytes.truncate(db::PAGE_SIZE);
@@ -255,7 +258,7 @@ fn error_in_an_outer_atomic_rolls_back_every_btree_op() -> anyhow::Result<()> {
     let mut run = Run::new()?;
     run.put(b"keep", b"me")?;
 
-    let bytes = fs::read(&run.db)?;
+    let bytes = image(&run.pager, &run.db)?;
     let (wal_end, count, free) = (
         run.pager.wal().end(),
         run.pager.page_count(),
@@ -274,7 +277,7 @@ fn error_in_an_outer_atomic_rolls_back_every_btree_op() -> anyhow::Result<()> {
     });
     ensure!(result.is_err(), "the outer closure should fail");
 
-    ensure!(fs::read(&run.db)? == bytes, "the file changed");
+    ensure!(image(&run.pager, &run.db)? == bytes, "the file changed");
     ensure!(run.pager.page_count() == count, "page count changed");
     ensure!(run.pager.free_page_count() == free, "free list changed");
     ensure!(run.pager.wal().end() == wal_end, "the WAL grew");

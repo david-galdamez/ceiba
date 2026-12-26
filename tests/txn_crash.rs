@@ -17,6 +17,8 @@
 
 #[path = "support/db.rs"]
 mod db;
+#[path = "support/image.rs"]
+mod image;
 
 use std::fs;
 use std::ops::Bound;
@@ -34,6 +36,7 @@ use ceiba::storage::pager::error::PagerError;
 use ceiba::storage::wal::format::LogReader;
 use ceiba::storage::wal::log::wal_path;
 use db::{new_pager, temp_db};
+use image::image;
 
 /// Create `a`, `b`, `u`, create the unique index, 5 seed inserts into `u`,
 /// the committed transaction, and the committed DDL transaction.
@@ -125,7 +128,7 @@ fn fixture(path: &Path) -> Result<Fixture> {
     db.engine_mut()
         .pager_mut()
         .set_checkpoint_threshold(u64::MAX);
-    let base = fs::read(path)?;
+    let base = image(db.engine().pager(), path)?;
     let mut snapshots = vec![snapshot(&db)?];
 
     // 1. Autocommit DDL and seed: a model with a unique index.

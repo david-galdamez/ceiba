@@ -6,9 +6,10 @@
 //! (no-steal) and no LSN comparison (images are idempotent). Compare ARIES
 //! redo in _Database Internals_, Ch. 5.
 
-use std::{fs::File, os::unix::fs::FileExt};
+use std::fs::File;
 
 use crate::storage::{
+    file_io::{read_exact_at, write_all_at},
     pager::{file_header::FileHeader, page::verify_checksum, types::PageSize},
     wal::{
         error::WalError,
@@ -30,7 +31,7 @@ pub struct RecoveryReport {
 /// too short or page 0 does not decode (it may be torn).
 fn read_header(db: &File) -> Result<Option<FileHeader>, WalError> {
     let mut prefix = [0u8; 512];
-    match db.read_exact_at(&mut prefix, 0) {
+    match read_exact_at(db, &mut prefix, 0) {
         Ok(()) => Ok(FileHeader::decode(&prefix).ok()),
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
         Err(e) => Err(e.into()),
@@ -41,7 +42,7 @@ fn read_header(db: &File) -> Result<Option<FileHeader>, WalError> {
 /// alone can decode on a torn page, so `page_count` is trusted only after this.
 fn page_zero_is_intact(db: &File, page_size: PageSize) -> Result<bool, WalError> {
     let mut page = vec![0u8; page_size.as_usize()];
-    match db.read_exact_at(&mut page, 0) {
+    match read_exact_at(db, &mut page, 0) {
         Ok(()) => Ok(verify_checksum(&page).is_ok()),
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
         Err(e) => Err(e.into()),
@@ -94,7 +95,7 @@ pub fn recover(
     let mut report = RecoveryReport::default();
     for record in reader.by_ref() {
         for (id, image) in record.pages() {
-            db.write_all_at(image, id.offset(page_size))?;
+            write_all_at(db, image, id.offset(page_size))?;
             report.pages = report.pages.saturating_add(1);
         }
         report.records = report.records.saturating_add(1);

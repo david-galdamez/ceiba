@@ -3,7 +3,6 @@
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions, TryLockError},
-    os::unix::fs::FileExt,
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
@@ -12,6 +11,7 @@ use std::{
 };
 
 use crate::storage::{
+    file_io::{read_exact_at, write_all_at},
     pager::{
         error::PagerError,
         file_header::FileHeader,
@@ -153,9 +153,7 @@ impl Shared {
     /// Reads `buf.len()` bytes of the WAL at `offset` through the duplicated
     /// descriptor.
     fn read_wal(&self, buf: &mut [u8], offset: u64) -> Result<(), PagerError> {
-        self.wal_file
-            .read_exact_at(buf, offset)
-            .map_err(|e| PagerError::Wal(WalError::Io(e)))
+        read_exact_at(&self.wal_file, buf, offset).map_err(|e| PagerError::Wal(WalError::Io(e)))
     }
 
     /// Reads the committed image of `page_id` that is not in the pool, into
@@ -190,9 +188,7 @@ impl Shared {
             found
         };
         if from_wal.is_none()
-            && let Err(e) = self
-                .file
-                .read_exact_at(buffer, page_id.offset(self.page_size))
+            && let Err(e) = read_exact_at(&self.file, buffer, page_id.offset(self.page_size))
         {
             // A page allocated by a commit that no checkpoint has copied yet
             // lies past the end of the file: it reads as the zero page it
@@ -416,7 +412,7 @@ impl Pager {
         let mut scratch = vec![0u8; pager_option.page_size.as_usize()].into_boxed_slice();
         file_header.encode(&mut scratch)?;
         stamp_checksum(&mut scratch)?;
-        file.write_all_at(&scratch, 0)?;
+        write_all_at(&file, &scratch, 0)?;
         file.sync_all()?;
 
         let wal = Wal::create(&wal_file, pager_option.page_size, sync_mode)?;
@@ -482,7 +478,7 @@ impl Pager {
 
         let mut buffer = [0u8; 512];
         // We read the first page to get the FileHeader so we use the 0 offset
-        file.read_exact_at(&mut buffer, 0)?;
+        read_exact_at(&file, &mut buffer, 0)?;
 
         let file_header = FileHeader::decode(&buffer).map_err(|e| PagerError::Corrupted {
             page: PageId::new(0),
@@ -516,7 +512,7 @@ impl Pager {
             op: None,
             wal_buf: Vec::new(),
         };
-        pager.shared.file.read_exact_at(&mut pager.scratch, 0)?;
+        read_exact_at(&pager.shared.file, &mut pager.scratch, 0)?;
 
         verify_checksum(&pager.scratch).map_err(|e| PagerError::Corrupted {
             page: PageId::new(0),
@@ -964,9 +960,7 @@ impl Pager {
         for (id, entry) in index.latest_entries() {
             self.wal.read_at(&mut self.scratch, entry.offset)?;
             verify(id, &self.scratch)?;
-            self.shared
-                .file
-                .write_all_at(&self.scratch, id.offset(page_size))?;
+            write_all_at(&self.shared.file, &self.scratch, id.offset(page_size))?;
             written = written.saturating_add(1);
         }
         drop(index);
@@ -1384,6 +1378,22 @@ impl Pager {
         Ok(self.shared.index()?.latest(page_id).map(|entry| entry.lsn))
     }
 
+    /// Reads `buf.len()` bytes of the database file at `offset`, through the
+    /// pager's own file handle. It bypasses the buffer pool and the WAL, so it
+    /// shows what the file holds, not what a reader would see. It does not
+    /// touch the pool statistics and does not check for poison. An inspector
+    /// for tests: on Windows the file lock is mandatory (ADR 0021), so no other
+    /// handle can read the file while the pager is open.
+    ///
+    /// # Errors
+    ///
+    /// - [`PagerError::Io`] if the read fails, or with `UnexpectedEof` if the
+    ///   file is shorter than `offset + buf.len()`.
+    #[doc(hidden)]
+    pub fn read_file_at(&self, buf: &mut [u8], offset: u64) -> Result<(), PagerError> {
+        Ok(read_exact_at(&self.shared.file, buf, offset)?)
+    }
+
     /// Returns a copy of the buffer pool counters.
     ///
     /// # Errors
@@ -1449,8 +1459,7 @@ fn stage_image(op: &mut OpState, id: PageId, image: &[u8]) {
 ///
 /// shortcut: advisory on unix (only cooperating lockers are stopped, raw
 /// reads still work), mandatory on Windows (it would block raw reads of the
-/// file). See ADR 0015 (section 4) and the cross-platform open decision in
-/// CLAUDE.md.
+/// file). See ADR 0015 (section 4) and ADR 0021.
 fn lock_exclusive(file: &File) -> Result<(), PagerError> {
     match file.try_lock() {
         Ok(()) => Ok(()),
@@ -1471,7 +1480,7 @@ fn open_or_create_wal(file: &File, path: &Path, sync: SyncMode) -> Result<Wal, P
                 return Err(PagerError::FileTooSmall { len });
             }
             let mut prefix = [0u8; 512];
-            file.read_exact_at(&mut prefix, 0)?;
+            read_exact_at(file, &mut prefix, 0)?;
             let header = FileHeader::decode(&prefix).map_err(|source| PagerError::Corrupted {
                 page: PageId::new(0),
                 source,
@@ -1484,8 +1493,16 @@ fn open_or_create_wal(file: &File, path: &Path, sync: SyncMode) -> Result<Wal, P
     }
 }
 
-/// fsyncs the directory that holds `path` (`.` when the path has no parent).
+/// fsyncs the directory that holds `path` (`.` when the path has no parent), so
+/// that the name of a new file survives a power cut.
+///
+/// On Windows it does nothing: `File::open` cannot open a directory there. A
+/// power cut can then lose the name of a new WAL file (ADR 0021).
 fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    // shortcut: no directory fsync on Windows, file header v3 closes the gap
+    if cfg!(windows) {
+        return Ok(());
+    }
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1620,6 +1637,54 @@ mod tests {
         Ok(())
     }
 
+    /// `read_file_at` shows the database file itself: the old bytes after a
+    /// commit, the new bytes after a checkpoint, and no pool traffic.
+    #[test]
+    fn read_file_at_sees_the_file_not_the_wal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut pager = Pager::create(&dir.path().join("p.db"), PagerOptions::default())?;
+        pager.set_checkpoint_threshold(u64::MAX);
+        let id = pager.allocate_page()?;
+        let size = pager.page_size().as_usize();
+        let mut old = vec![7u8; size];
+        pager.write_page(id, &mut old)?;
+        pager.checkpoint()?;
+        let offset = id.offset(pager.page_size());
+        let mut got = vec![0u8; size];
+        pager.read_file_at(&mut got, offset)?;
+        ensure!(got == old);
+
+        let mut new = vec![8u8; size];
+        pager.write_page(id, &mut new)?;
+        let stats = pager.pool_stats()?;
+        pager.read_file_at(&mut got, offset)?;
+        ensure!(got == old, "the commit is still only in the WAL");
+        ensure!(pager.pool_stats()? == stats, "the pool was not touched");
+
+        pager.checkpoint()?;
+        let stats = pager.pool_stats()?;
+        pager.read_file_at(&mut got, offset)?;
+        ensure!(got == new, "the checkpoint moved the page to the file");
+        ensure!(pager.pool_stats()? == stats, "the pool was not touched");
+        Ok(())
+    }
+
+    /// Reading past the end of the file is `UnexpectedEof`.
+    #[test]
+    fn read_file_at_past_the_end_is_unexpected_eof() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("p.db");
+        let pager = Pager::create(&path, PagerOptions::default())?;
+        let len = std::fs::metadata(&path)?.len();
+        let mut buf = [0u8; 8];
+        let result = pager.read_file_at(&mut buf, len);
+        ensure!(matches!(
+            result,
+            Err(PagerError::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+        Ok(())
+    }
+
     /// A poisoned pager must not checkpoint when dropped: its WAL may hold
     /// commits that never reached the database file.
     #[test]
@@ -1649,7 +1714,8 @@ mod tests {
         let id = pager.allocate_page()?;
         let mut page = vec![9u8; pager.page_size().as_usize()];
         pager.write_page(id, &mut page)?;
-        let file_before = std::fs::read(&path)?;
+        let mut file_before = vec![0u8; usize::try_from(std::fs::metadata(&path)?.len())?];
+        pager.read_file_at(&mut file_before, 0)?;
         pager.shared.poison();
         drop(pager);
         ensure!(
@@ -1974,6 +2040,92 @@ mod tests {
             snap.read_page(PageId::HEADER, &mut buf),
             Err(PagerError::Poisoned)
         ));
+        Ok(())
+    }
+
+    // ---- buffer pool: reads that must reach the file ----
+    //
+    // These tests flip a byte of a page while the pager is open, so they use
+    // the pager's own file handle. On Windows no other handle may write the
+    // file of an open database (ADR 0021).
+
+    /// A new pager with 512-byte pages and no fsync.
+    fn pool_pager(dir: &tempfile::TempDir) -> Result<Pager> {
+        let mut pager = Pager::create(
+            &dir.path().join("p.db"),
+            PagerOptions {
+                page_size: PageSize::new(u32::try_from(PS)?)?,
+            },
+        )?;
+        pager.set_sync_mode(SyncMode::Off);
+        Ok(pager)
+    }
+
+    /// Allocates a page and writes `fill` bytes into it.
+    fn new_page(pager: &mut Pager, fill: u8) -> Result<PageId> {
+        let id = pager.allocate_page()?;
+        put(pager, id, fill)?;
+        Ok(id)
+    }
+
+    fn read(pager: &Pager, id: PageId) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; PS];
+        pager.read_page(id, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// Flips the bits of one byte of the data file, at `offset` bytes into
+    /// page `id`, through the pager's own file handle.
+    fn flip_file_byte(pager: &Pager, id: PageId, offset: u64) -> Result<()> {
+        let at = id
+            .offset(pager.page_size())
+            .checked_add(offset)
+            .ok_or_else(|| anyhow::anyhow!("offset overflow"))?;
+        let mut byte = [0u8; 1];
+        read_exact_at(&pager.shared.file, &mut byte, at)?;
+        let [value] = byte;
+        write_all_at(&pager.shared.file, &[value ^ 0xFF], at)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_cached_page_is_served_without_touching_the_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut pager = pool_pager(&dir)?;
+        let id = new_page(&mut pager, 7)?;
+        let before = read(&pager, id)?;
+        pager.checkpoint()?; // write-back: the file only has the page after this
+        flip_file_byte(&pager, id, 300)?;
+        ensure!(read(&pager, id)? == before, "hit must not read the file");
+        Ok(())
+    }
+
+    #[test]
+    fn capacity_zero_reads_the_file_every_time() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut pager = pool_pager(&dir)?;
+        pager.set_pool_capacity(0)?;
+        let id = new_page(&mut pager, 7)?;
+        read(&pager, id)?;
+        pager.checkpoint()?; // reads prefer the WAL image (ADR 0019); make the file the source
+        flip_file_byte(&pager, id, 300)?;
+        ensure!(matches!(
+            read(&pager, id),
+            Err(e) if e.downcast_ref::<PagerError>().is_some_and(|p| matches!(p, PagerError::Corrupted { .. }))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn set_pool_capacity_empties_the_pool() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut pager = pool_pager(&dir)?;
+        let id = new_page(&mut pager, 7)?;
+        read(&pager, id)?;
+        pager.checkpoint()?; // write-back: the file only has the page after this
+        flip_file_byte(&pager, id, 300)?;
+        pager.set_pool_capacity(8)?;
+        ensure!(read(&pager, id).is_err(), "pool must be empty after resize");
         Ok(())
     }
 }

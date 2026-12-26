@@ -42,6 +42,8 @@
 //! Expected values come from the model, not from the code under test.
 
 mod common;
+#[path = "support/image.rs"]
+mod image;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -58,6 +60,7 @@ use ceiba::storage::wal::log::SyncMode;
 use common::{
     add, cells_of, check_compacted, check_free_gap_zeroed, check_invariants, empty_page, sub,
 };
+use image::image;
 use proptest::prelude::*;
 use proptest::sample::Index;
 
@@ -375,7 +378,7 @@ fn run_misuse(
     path: &Path,
     misuse: &Misuse,
 ) -> anyhow::Result<()> {
-    let before = fs::read(path)?;
+    let before = image(pager, path)?;
     let size = model.page_size;
     let count = model.page_count;
     let beyond = |n: u32| count.checked_add(n).context("page id overflow");
@@ -458,7 +461,7 @@ fn run_misuse(
         }
     }
     ensure!(
-        fs::read(path)? == before,
+        image(pager, path)? == before,
         "a rejected call changed the file"
     );
     Ok(())

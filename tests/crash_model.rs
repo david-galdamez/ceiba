@@ -91,6 +91,8 @@
 
 #[path = "support/db.rs"]
 mod db;
+#[path = "support/image.rs"]
+mod image;
 #[path = "support/lookup.rs"]
 mod lookup;
 #[path = "support/pages.rs"]
@@ -108,6 +110,7 @@ use ceiba::storage::wal::format::{HEADER_SIZE, LogReader, RecordRef};
 use ceiba::storage::wal::log::wal_path;
 use ceiba::storage::wal::recovery::RecoveryReport;
 use db::{PAGE_SIZE, new_pager, temp_db};
+use image::image;
 use lookup::{ensure_missing, ensure_value, get};
 use pages::{overlay, page_at, torn};
 use proptest::prelude::*;
@@ -448,7 +451,7 @@ fn state(pager: &Pager, trees: &[BTree], acts_done: usize, path: &Path) -> Resul
         free_pages: pager.free_page_count(),
         roots: trees.iter().map(|t| t.root()).collect(),
         wal_end: pager.wal().end(),
-        db: fs::read(path)?,
+        db: image(pager, path)?,
     })
 }
 
@@ -565,7 +568,7 @@ fn close_epoch(
     run.epochs.push(Epoch {
         base,
         wal,
-        end_db: fs::read(path)?,
+        end_db: image(pager, path)?,
         states,
     });
     Ok(())
@@ -596,7 +599,7 @@ fn run(acts: &[Act], frames: usize) -> Result<Run> {
         txn_records: 0,
         aborts: 0,
     };
-    let mut base = fs::read(&path)?;
+    let mut base = image(&pager, &path)?;
     let mut states = vec![state(&pager, &trees, 0, &path)?];
     let header = u64::try_from(HEADER_SIZE)?;
     for (i, act) in acts.iter().enumerate() {
@@ -611,7 +614,7 @@ fn run(acts: &[Act], frames: usize) -> Result<Run> {
                     std::mem::take(&mut base),
                     std::mem::take(&mut states),
                 )?;
-                base = fs::read(&path)?;
+                base = image(&pager, &path)?;
                 states = vec![state(&pager, &trees, done, &path)?];
             }
             continue;

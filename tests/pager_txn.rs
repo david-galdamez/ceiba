@@ -4,6 +4,8 @@
 
 #[path = "support/db.rs"]
 mod db;
+#[path = "support/image.rs"]
+mod image;
 
 use std::{fs, path::Path};
 
@@ -17,6 +19,7 @@ use ceiba::storage::{
     },
 };
 use db::{new_pager, temp_db};
+use image::image;
 
 /// Number of valid records in the WAL file of the database at `db`.
 fn wal_records(db: &Path) -> Result<usize> {
@@ -71,7 +74,7 @@ fn abort_leaves_everything_unchanged() -> Result<()> {
     let tree = BTree::create(&mut pager)?;
     tree.put(&mut pager, b"keep", b"v")?;
     pager.checkpoint()?;
-    let bytes = fs::read(&path)?;
+    let bytes = image(&pager, &path)?;
     let wal_end = pager.wal().end();
     let (count, free) = (pager.page_count(), pager.free_page_count());
     let stats = pager.pool_stats()?;
@@ -85,7 +88,10 @@ fn abort_leaves_everything_unchanged() -> Result<()> {
     ensure!(pager.wal().end() == wal_end);
     ensure!(pager.page_count() == count);
     ensure!(pager.free_page_count() == free);
-    ensure!(fs::read(&path)? == bytes, "file length and bytes unchanged");
+    ensure!(
+        image(&pager, &path)? == bytes,
+        "file length and bytes unchanged"
+    );
     ensure!(pager.pool_stats()?.write_backs == stats.write_backs);
     ensure!(get(tree, &pager, b"keep")?.as_deref() == Some(b"v".as_slice()));
     ensure!(get(tree, &pager, &30u32.to_be_bytes())?.is_none());
@@ -186,7 +192,7 @@ fn statement_failing_after_staging_dooms_the_transaction() -> Result<()> {
     let mut pager = new_pager(&path)?;
     let tree = BTree::create(&mut pager)?;
     pager.checkpoint()?;
-    let bytes = fs::read(&path)?;
+    let bytes = image(&pager, &path)?;
     let wal_end = pager.wal().end();
     let (count, free) = (pager.page_count(), pager.free_page_count());
     let records = wal_records(&path)?;
@@ -216,7 +222,7 @@ fn statement_failing_after_staging_dooms_the_transaction() -> Result<()> {
     ensure!(!pager.in_transaction());
     ensure!(wal_records(&path)? == records);
     ensure!(pager.wal().end() == wal_end);
-    ensure!(fs::read(&path)? == bytes);
+    ensure!(image(&pager, &path)? == bytes);
     ensure!((pager.page_count(), pager.free_page_count()) == (count, free));
     ensure!(get(tree, &pager, b"early")?.is_none());
     Ok(())

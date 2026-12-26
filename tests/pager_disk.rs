@@ -64,6 +64,13 @@ use ceiba::storage::pager::types::{PageId, PageSize};
 use proptest::prelude::*;
 use tempfile::TempDir;
 
+#[path = "support/image.rs"]
+mod image;
+#[path = "support/patch.rs"]
+mod patch;
+use image::image;
+use patch::patch;
+
 /// Page sizes allowed by ADR 0001 that the tests cover: smallest, default, largest.
 const SIZES: [u32; 3] = [512, 4096, 65536];
 
@@ -129,15 +136,6 @@ fn file_len(path: &Path) -> anyhow::Result<u64> {
     Ok(fs::metadata(path)?.len())
 }
 
-/// Overwrites bytes of the file at `path`, starting at `offset`, without the
-/// pager. Used to simulate corruption.
-fn patch(path: &Path, offset: u64, bytes: &[u8]) -> anyhow::Result<()> {
-    use std::os::unix::fs::FileExt;
-    let file = OpenOptions::new().write(true).open(path)?;
-    file.write_all_at(bytes, offset)?;
-    Ok(())
-}
-
 /// XORs one byte of the file at `path` with `0xFF`.
 fn flip_byte(path: &Path, offset: u64) -> anyhow::Result<()> {
     let data = fs::read(path)?;
@@ -153,9 +151,13 @@ fn set_file_len(path: &Path, len: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reads page `id` straight from the file, without the pager.
+/// Reads page `id` straight from a closed file, without the pager.
 fn raw_page(path: &Path, size: usize, id: u32) -> anyhow::Result<Vec<u8>> {
-    let data = fs::read(path)?;
+    page_of(&fs::read(path)?, size, id)
+}
+
+/// Cuts page `id` out of a file image.
+fn page_of(data: &[u8], size: usize, id: u32) -> anyhow::Result<Vec<u8>> {
     let start = size
         .checked_mul(usize::try_from(id)?)
         .context("offset overflow")?;
@@ -513,7 +515,7 @@ fn allocate_updates_the_header_on_disk() -> anyhow::Result<()> {
     pager.allocate_page()?;
     pager.allocate_page()?;
     pager.checkpoint()?; // write-back: dirty frames reach the file at a checkpoint
-    let header_page = raw_page(&path, 512, 0)?;
+    let header_page = page_of(&image(&pager, &path)?, 512, 0)?;
     ensure!(
         raw_checksum_ok(&header_page)?,
         "page 0 checksum not restamped"
@@ -596,7 +598,7 @@ fn write_stamps_the_checksum_into_the_buffer() -> anyhow::Result<()> {
     pager.checkpoint()?; // write-back: dirty frames reach the file at a checkpoint
     verify_checksum(&buf)?;
     ensure!(
-        raw_page(&path, 512, 1)? == buf,
+        page_of(&image(&pager, &path)?, 512, 1)? == buf,
         "the file must hold exactly the stamped buffer"
     );
     Ok(())
@@ -680,12 +682,16 @@ fn page_0_can_be_read() -> anyhow::Result<()> {
 fn reading_a_corrupted_page_reports_its_id() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 512, 2)?;
-    pager.set_pool_capacity(0)?; // a cached page would hide the corruption
     pager.write_page(PageId::new(2), &mut page_with(512, 7)?)?;
-    // The committed image is also in the WAL, and a read prefers it (ADR 0019).
-    // Checkpoint so the read goes to the file that is about to be corrupted.
+    // Checkpoint so the file has the page, and drop the pager (an open file
+    // cannot be written through a second handle on Windows, ADR 0021). The
+    // explicit checkpoint keeps a failure visible: drop ignores its error.
     pager.checkpoint()?;
+    drop(pager);
     flip_byte(&path, 1324)?; // byte 300 of page 2
+    // A new pager has an empty pool and an empty WAL, so the read goes to the
+    // damaged file.
+    let pager = Pager::open(&path)?;
     let mut buf = vec![0u8; 512];
     let err = pager
         .read_page(PageId::new(2), &mut buf)
@@ -712,7 +718,7 @@ fn reading_a_corrupted_page_reports_its_id() -> anyhow::Result<()> {
 fn writing_page_0_is_rejected() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = create(&path, 512)?;
-    let before = fs::read(&path)?;
+    let before = image(&pager, &path)?;
     let err = pager
         .write_page(PageId::HEADER, &mut page_with(512, 1)?)
         .err()
@@ -721,7 +727,7 @@ fn writing_page_0_is_rejected() -> anyhow::Result<()> {
         matches!(err, PagerError::ReservedPage { page } if page == PageId::HEADER),
         "got {err:?}"
     );
-    ensure!(fs::read(&path)? == before, "the file changed");
+    ensure!(image(&pager, &path)? == before, "the file changed");
     Ok(())
 }
 
@@ -755,7 +761,7 @@ fn pages_past_the_end_are_out_of_bounds() -> anyhow::Result<()> {
 fn buffers_of_the_wrong_size_are_rejected() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 512, 1)?;
-    let before = fs::read(&path)?;
+    let before = image(&pager, &path)?;
     for len in [0, 16, 511, 513, 4096] {
         let mut buf = vec![0u8; len];
         let write = pager.write_page(PageId::new(1), &mut buf).err();
@@ -769,7 +775,7 @@ fn buffers_of_the_wrong_size_are_rejected() -> anyhow::Result<()> {
             "read with {len} bytes: got {read:?}"
         );
     }
-    ensure!(fs::read(&path)? == before, "the file changed");
+    ensure!(image(&pager, &path)? == before, "the file changed");
     Ok(())
 }
 
@@ -817,7 +823,7 @@ fn catalog_root_is_written_to_the_header_on_disk() -> anyhow::Result<()> {
     let mut pager = create_with_pages(&path, 512, 2)?;
     pager.set_catalog_root(Some(PageId::new(2)))?;
     pager.checkpoint()?; // write-back: dirty frames reach the file at a checkpoint
-    let header_page = raw_page(&path, 512, 0)?;
+    let header_page = page_of(&image(&pager, &path)?, 512, 0)?;
     ensure!(
         raw_checksum_ok(&header_page)?,
         "page 0 checksum not restamped"

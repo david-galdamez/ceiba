@@ -31,6 +31,8 @@
 mod btree_check;
 #[path = "support/db.rs"]
 mod db;
+#[path = "support/image.rs"]
+mod image;
 #[path = "support/leaks.rs"]
 mod leaks;
 #[path = "support/lookup.rs"]
@@ -52,6 +54,7 @@ use ceiba::storage::btree::{BTree, Direction, verify_tree};
 use ceiba::storage::pager::disk::Pager;
 use ceiba::storage::pager::types::PageId;
 use db::{new_pager, temp_db};
+use image::image;
 use leaks::ensure_no_leaks;
 use lookup::{ensure_missing, ensure_value, get};
 use proptest::prelude::*;
@@ -596,7 +599,7 @@ fn a_corrupt_chain_fails_the_delete_and_changes_nothing() -> anyhow::Result<()> 
     LeafNodeMut::init(&mut buf)?;
     pager.write_page(PageId::new(3), &mut buf)?;
 
-    let bytes = std::fs::read(&path)?;
+    let bytes = image(&pager, &path)?;
     let (wal_end, count, free) = (
         pager.wal().end(),
         pager.page_count(),
@@ -610,7 +613,7 @@ fn a_corrupt_chain_fails_the_delete_and_changes_nothing() -> anyhow::Result<()> 
         other => bail!("expected CorruptTree, got {other:?}"),
     }
 
-    ensure!(std::fs::read(&path)? == bytes, "file changed");
+    ensure!(image(&pager, &path)? == bytes, "file changed");
     ensure!(pager.wal().end() == wal_end, "WAL grew");
     ensure!(pager.page_count() == count, "page count changed");
     ensure!(pager.free_page_count() == free, "free list changed");

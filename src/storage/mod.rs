@@ -2,5 +2,6 @@
 
 pub mod btree;
 pub mod engine;
+mod file_io;
 pub mod pager;
 pub mod wal;

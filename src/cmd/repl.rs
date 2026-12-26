@@ -1240,7 +1240,14 @@ mod tests {
         let id = inserted_id("insert m '{\"a\":1}'", &mut db)?;
         let copy_dir = tempfile::tempdir()?;
         let copy = copy_dir.path().join("c.db");
-        std::fs::copy(&path, &copy)?;
+        // The lock is mandatory on Windows: read the file through the pager.
+        let mut bytes = vec![
+            0u8;
+            usize::try_from(std::fs::metadata(&path)?.len())
+                .map_err(|e| ReplError::Input(e.to_string()))?
+        ];
+        db.engine().pager().read_file_at(&mut bytes, 0)?;
+        std::fs::write(&copy, bytes)?;
         std::fs::copy(wal_path(&path), wal_path(&copy))?;
         drop(db);
 

@@ -6,11 +6,11 @@
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
-    os::unix::fs::FileExt,
     path::{Path, PathBuf},
 };
 
 use crate::storage::{
+    file_io::{read_exact_at, write_all_at},
     pager::types::PageSize,
     wal::{
         error::WalError,
@@ -87,11 +87,10 @@ impl Wal {
     pub fn open(path: &Path) -> Result<Self, WalError> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         let mut buf = [0u8; HEADER_SIZE];
-        file.read_exact_at(&mut buf, 0)
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::UnexpectedEof => WalError::CorruptHeader,
-                _ => WalError::Io(e),
-            })?;
+        read_exact_at(&file, &mut buf, 0).map_err(|e| match e.kind() {
+            std::io::ErrorKind::UnexpectedEof => WalError::CorruptHeader,
+            _ => WalError::Io(e),
+        })?;
         let header = WalHeader::decode(&buf)?;
         let end = file.metadata()?.len();
         Ok(Self { file, header, end })
@@ -125,7 +124,7 @@ impl Wal {
     /// [`WalError::Io`] if the write or sync fails.
     pub fn append(&mut self, rec: &[u8], sync: SyncMode) -> Result<u64, WalError> {
         let lsn = self.next_lsn();
-        self.file.write_all_at(rec, self.end)?;
+        write_all_at(&self.file, rec, self.end)?;
         if sync == SyncMode::Full {
             self.file.sync_data()?;
         }
@@ -163,7 +162,7 @@ impl Wal {
     ///
     /// [`WalError::Io`] if the read fails or reaches the end of the file.
     pub fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<(), WalError> {
-        self.file.read_exact_at(buf, offset)?;
+        read_exact_at(&self.file, buf, offset)?;
         Ok(())
     }
 
@@ -187,14 +186,14 @@ impl Wal {
             usize::try_from(self.file.metadata()?.len()).map_err(|_| WalError::RecordTooLarge)?;
         buf.clear();
         buf.resize(len, 0);
-        self.file.read_exact_at(buf, 0)?;
+        read_exact_at(&self.file, buf, 0)?;
         Ok(())
     }
 
     fn write_header(&self, header: WalHeader) -> Result<(), WalError> {
         let mut buf = [0u8; HEADER_SIZE];
         header.encode(&mut buf)?;
-        self.file.write_all_at(&buf, 0)?;
+        write_all_at(&self.file, &buf, 0)?;
         Ok(())
     }
 
@@ -303,7 +302,7 @@ mod tests {
         }
         .encode(&mut hdr)?;
         let f = OpenOptions::new().write(true).open(&path)?;
-        f.write_all_at(&hdr, 0)?;
+        write_all_at(&f, &hdr, 0)?;
         drop(f);
         ensure!(lsns(&Wal::open(&path)?)?.is_empty());
         Ok(())

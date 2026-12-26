@@ -21,7 +21,7 @@
 //! - A property test checks any sequence of frees and allocations against a
 //!   simple stack model.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -37,6 +37,13 @@ use ceiba::storage::pager::types::{PageId, PageSize};
 use proptest::prelude::*;
 use proptest::sample::Index;
 use tempfile::TempDir;
+
+#[path = "support/image.rs"]
+mod image;
+#[path = "support/patch.rs"]
+mod patch;
+use image::image;
+use patch::patch;
 
 /// Page sizes allowed by ADR 0001 that the tests cover: smallest, default, largest.
 const SIZES: [u32; 3] = [512, 4096, 65536];
@@ -109,26 +116,19 @@ fn file_offset(id: u32, offset: usize) -> anyhow::Result<u64> {
         .context("offset overflow")
 }
 
-/// Overwrites bytes of the file at `path`, starting at `offset`, without the
-/// pager. Used to simulate corruption. The caller must have dropped or synced
-/// the pager first, so the WAL is empty and recovery cannot repair the
-/// tampering.
-fn patch(path: &Path, offset: u64, bytes: &[u8]) -> anyhow::Result<()> {
-    use std::os::unix::fs::FileExt;
-    let file = OpenOptions::new().write(true).open(path)?;
-    file.write_all_at(bytes, offset)?;
-    Ok(())
-}
-
-/// Reads 512-byte page `id` straight from the file, without the pager.
-fn raw_page(path: &Path, id: u32) -> anyhow::Result<Vec<u8>> {
-    let data = fs::read(path)?;
+/// Cuts 512-byte page `id` out of a file image.
+fn page_of(data: &[u8], id: u32) -> anyhow::Result<Vec<u8>> {
     let start = usize::try_from(file_offset(id, 0)?)?;
     let end = start.checked_add(512).context("offset overflow")?;
     Ok(data
         .get(start..end)
         .context("page past end of file")?
         .to_vec())
+}
+
+/// Reads 512-byte page `id` straight from a closed file, without the pager.
+fn raw_page(path: &Path, id: u32) -> anyhow::Result<Vec<u8>> {
+    page_of(&fs::read(path)?, id)
 }
 
 /// Checks that the stored checksum of a raw page is the CRC32 of `[4, len)`.
@@ -146,9 +146,9 @@ fn set_u32_and_restamp(path: &Path, id: u32, offset: usize, value: u32) -> anyho
     patch(path, file_offset(id, 0)?, &crc.to_le_bytes())
 }
 
-/// Decodes the file header straight from page 0 of the file.
-fn header_on_disk(path: &Path) -> anyhow::Result<FileHeader> {
-    Ok(FileHeader::decode(&raw_page(path, 0)?)?)
+/// Decodes the file header from page 0 of a file image.
+fn header_on_disk(data: &[u8]) -> anyhow::Result<FileHeader> {
+    Ok(FileHeader::decode(&page_of(data, 0)?)?)
 }
 
 /// Allocates and returns the error, failing the test if `allocate_page` succeeds.
@@ -357,7 +357,8 @@ fn free_writes_the_free_page_and_the_header_to_disk() -> anyhow::Result<()> {
     free_all(&mut pager, &[2, 4])?;
     pager.checkpoint()?; // write-back: dirty frames reach the file at a checkpoint
 
-    let header = header_on_disk(&path)?;
+    let disk = image(&pager, &path)?;
+    let header = header_on_disk(&disk)?;
     ensure!(
         header.freelist_head == Some(PageId::new(4)),
         "head on disk: {:?}",
@@ -366,13 +367,13 @@ fn free_writes_the_free_page_and_the_header_to_disk() -> anyhow::Result<()> {
     ensure!(header.freelist_count == 2, "count on disk");
     ensure!(header.page_count == 5, "page_count on disk");
 
-    let page_4 = raw_page(&path, 4)?;
+    let page_4 = page_of(&disk, 4)?;
     ensure!(raw_checksum_ok(&page_4)?, "page 4 checksum not stamped");
     ensure!(
         decode_free_page(&page_4)? == Some(PageId::new(2)),
         "page 4 must link to page 2"
     );
-    let page_2 = raw_page(&path, 2)?;
+    let page_2 = page_of(&disk, 2)?;
     ensure!(raw_checksum_ok(&page_2)?, "page 2 checksum not stamped");
     ensure!(
         decode_free_page(&page_2)?.is_none(),
@@ -426,7 +427,7 @@ fn the_free_list_persists_after_reopen() -> anyhow::Result<()> {
 fn freeing_page_0_is_rejected() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 2)?;
-    let before = fs::read(&path)?;
+    let before = image(&pager, &path)?;
     let err = pager
         .free_page(PageId::HEADER)
         .err()
@@ -435,7 +436,7 @@ fn freeing_page_0_is_rejected() -> anyhow::Result<()> {
         matches!(err, PagerError::ReservedPage { page } if page == PageId::HEADER),
         "got {err:?}"
     );
-    ensure!(fs::read(&path)? == before, "the file changed");
+    ensure!(image(&pager, &path)? == before, "the file changed");
     ensure!(pager.free_page_count() == 0, "free_page_count changed");
     Ok(())
 }
@@ -444,7 +445,7 @@ fn freeing_page_0_is_rejected() -> anyhow::Result<()> {
 fn freeing_a_page_past_the_end_is_rejected() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 2)?;
-    let before = fs::read(&path)?;
+    let before = image(&pager, &path)?;
     for raw in [3, 4, u32::MAX] {
         let id = PageId::new(raw);
         let err = pager
@@ -456,7 +457,7 @@ fn freeing_a_page_past_the_end_is_rejected() -> anyhow::Result<()> {
             "free {raw}: got {err:?}"
         );
     }
-    ensure!(fs::read(&path)? == before, "the file changed");
+    ensure!(image(&pager, &path)? == before, "the file changed");
     ensure!(pager.free_page_count() == 0, "free_page_count changed");
     Ok(())
 }
@@ -472,14 +473,14 @@ fn allocate_rejects_a_head_that_is_not_a_free_page() -> anyhow::Result<()> {
     let mut pager = create_with_pages(&path, 3)?;
     pager.free_page(PageId::new(3))?;
     pager.write_page(PageId::new(3), &mut slotted_page(1)?)?;
-    let before = fs::read(&path)?;
+    let before = image(&pager, &path)?;
 
     let err = allocate_err(&mut pager)?;
     ensure!(
         matches!(err, PagerError::FreelistCorrupted { page, .. } if page == PageId::new(3)),
         "got {err:?}"
     );
-    ensure!(fs::read(&path)? == before, "the file changed");
+    ensure!(image(&pager, &path)? == before, "the file changed");
     ensure!(pager.free_page_count() == 1, "free_page_count changed");
     ensure!(pager.page_count() == 4, "page_count changed");
 
@@ -497,10 +498,15 @@ fn allocate_reports_a_head_with_a_bad_checksum() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 3)?;
     pager.free_page(PageId::new(3))?;
-    pager.set_pool_capacity(0)?; // the file is edited under a live pager
-    pager.checkpoint()?; // reads prefer the WAL image (ADR 0019); make the file the source
+    // Checkpoint so the file has the page, then drop the pager: an open file
+    // cannot be written through a second handle on Windows (ADR 0021). The
+    // explicit checkpoint keeps a failure visible, because drop ignores it.
+    pager.checkpoint()?;
+    drop(pager);
     patch(&path, file_offset(3, 100)?, &[0xFF])?;
-    let before = fs::read(&path)?;
+    // A new pager has an empty pool and an empty WAL, so reads go to the file.
+    let mut pager = Pager::open(&path)?;
+    let before = image(&pager, &path)?;
 
     let err = allocate_err(&mut pager)?;
     ensure!(
@@ -513,7 +519,7 @@ fn allocate_reports_a_head_with_a_bad_checksum() -> anyhow::Result<()> {
         ),
         "got {err:?}"
     );
-    ensure!(fs::read(&path)? == before, "the file changed");
+    ensure!(image(&pager, &path)? == before, "the file changed");
     ensure!(pager.free_page_count() == 1, "free_page_count changed");
     Ok(())
 }
@@ -523,17 +529,22 @@ fn allocate_rejects_a_next_page_past_the_end() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 3)?;
     free_all(&mut pager, &[2, 3])?;
-    pager.set_pool_capacity(0)?; // the file is edited under a live pager
-    pager.checkpoint()?; // reads prefer the WAL image (ADR 0019); make the file the source
+    // Checkpoint so the file has the pages, then drop the pager: an open file
+    // cannot be written through a second handle on Windows (ADR 0021). The
+    // explicit checkpoint keeps a failure visible, because drop ignores it.
+    pager.checkpoint()?;
+    drop(pager);
     set_u32_and_restamp(&path, 3, OFF_NEXT_FREE, 99)?;
-    let before = fs::read(&path)?;
+    // A new pager has an empty pool and an empty WAL, so reads go to the file.
+    let mut pager = Pager::open(&path)?;
+    let before = image(&pager, &path)?;
 
     let err = allocate_err(&mut pager)?;
     ensure!(
         matches!(err, PagerError::FreelistCorrupted { page, .. } if page == PageId::new(3)),
         "got {err:?}"
     );
-    ensure!(fs::read(&path)? == before, "the file changed");
+    ensure!(image(&pager, &path)? == before, "the file changed");
     ensure!(pager.free_page_count() == 2, "free_page_count changed");
     Ok(())
 }
@@ -656,9 +667,14 @@ fn verify_reports_a_page_with_a_bad_checksum() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 4)?;
     free_all(&mut pager, &[2, 3, 4])?;
-    pager.set_pool_capacity(0)?; // the file is edited under a live pager
-    pager.checkpoint()?; // reads prefer the WAL image (ADR 0019); make the file the source
+    // Checkpoint so the file has the pages, then drop the pager: an open file
+    // cannot be written through a second handle on Windows (ADR 0021). The
+    // explicit checkpoint keeps a failure visible, because drop ignores it.
+    pager.checkpoint()?;
+    drop(pager);
     patch(&path, file_offset(3, 100)?, &[0xFF])?;
+    // A new pager has an empty pool and an empty WAL, so reads go to the file.
+    let pager = Pager::open(&path)?;
 
     let err = verify_err(&pager)?;
     ensure!(

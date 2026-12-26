@@ -94,3 +94,41 @@ impl From<std::io::Error> for ClientError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error, ErrorKind};
+
+    use super::ClientError;
+
+    #[test]
+    fn io_errors_map_by_kind() {
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+        ] {
+            assert!(
+                matches!(
+                    ClientError::from(Error::from(kind)),
+                    ClientError::ConnectionClosed
+                ),
+                "{kind:?} must become ConnectionClosed"
+            );
+        }
+        for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
+            assert!(
+                matches!(
+                    ClientError::from(Error::from(kind)),
+                    ClientError::Timeout(_)
+                ),
+                "{kind:?} must become Timeout"
+            );
+        }
+        assert!(matches!(
+            ClientError::from(Error::from(ErrorKind::PermissionDenied)),
+            ClientError::Io(_)
+        ));
+    }
+}

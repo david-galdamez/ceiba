@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1"
 clap = { version = "4.6.7", features = ["derive"] }
+getrandom = { version = "0.4", features = ["std"] }
 serde = "1.0.229"
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 shlex = "2.0.1"
