@@ -144,7 +144,8 @@ cargo test
 - Crash/recovery tests for the WAL (`tests/crash.rs`, `tests/crash_model.rs`)
   with every change to the WAL, recovery or write order.
 - The CI pipeline in the git repository runs the same checks. A red CI is never
-  merged.
+  merged. CI runs on Linux and macOS on every push and pull request. Windows
+  runs only on pull requests to `main`, because it takes about 10 minutes.
 - The Rust version is pinned in `rust-toolchain.toml`. Raise it on purpose, in
   its own commit, which also fixes any new clippy warnings.
 
@@ -203,7 +204,8 @@ Not covered by an ADR:
 - Vectors will live in dedicated vector tables (future phase).
 - The REPL (`ceiba-repl`) stays as a test tool.
 - Target platforms are Linux, macOS and Windows. The code runs and is tested on
-  all three in CI. Platform-specific code stays in small places:
+  all three in CI (Windows only on pull requests to `main`). Platform-specific
+  code stays in small places:
   `src/storage/file_io.rs`, `sync_parent_dir` in
   `src/storage/pager/disk.rs`, and the stop signals in
   `src/bin/ceiba-server.rs`. New platform-specific code needs a `shortcut:`

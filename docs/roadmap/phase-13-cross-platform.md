@@ -6,6 +6,7 @@ Status: done. ADRs 0021 (files, durability and locking) and 0022
 
 Goal: Ceiba builds, and passes the same test suite, on Linux, macOS and Windows.
 CI runs the three on every push.
+Later, to save time, Windows was limited to pull requests to `main`.
 
 ## Non-goals
 
