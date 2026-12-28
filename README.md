@@ -195,7 +195,8 @@ which commits on `Ok` and aborts on `Err`.
 ## Platforms
 
 Ceiba runs on Linux, macOS and Windows. CI runs the format check, clippy and
-all tests on the three platforms (ADR 0021, ADR 0022).
+all tests on Linux and macOS on every push, and on Windows on pull requests to
+`main` (ADR 0021, ADR 0022).
 
 - **Durability on Windows.** Durability after a power cut is not proven on
   Windows. Ceiba does not fsync the directory there, so a power cut can lose the
@@ -266,7 +267,8 @@ implementations (for example an LSM-Tree) can be tried later.
 
 ## Getting started
 
-Requirements: a recent stable Rust toolchain (edition 2024).
+Requirements: [rustup](https://rustup.rs). The `rust-toolchain.toml` file pins
+the Rust version. rustup installs it on first use.
 
 ```bash
 cargo build
@@ -468,8 +470,9 @@ cargo test
 
 All three must pass before every commit. The
 [CI workflow](.github/workflows/ci.yml) runs the same three commands on every
-push and on every pull request. See [AGENTS.md](AGENTS.md) for the development
-workflow and coding rules.
+push and pull request on Linux and macOS. On Windows it runs only for pull
+requests to `main`, because it is slow. See [AGENTS.md](AGENTS.md) for the
+development workflow and coding rules.
 
 ## References
 
