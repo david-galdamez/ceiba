@@ -89,3 +89,10 @@ On unix, the fsync of the directory makes the name of a new file durable.
 - Readers on Windows may run one after another inside the operating system,
   because they share one file handle *(not verified)*. That affects speed, not
   results.
+
+## Amendment 1 (2026-12-28): the lost WAL name is detected
+
+File header v3 (ADR 0023) adds the marker that the first consequence asks for.
+If a power cut on Windows loses the name of the WAL, the next `open` fails with
+`MissingWal` instead of creating an empty WAL. The commits in the lost WAL are
+still lost, so durability after a power cut on Windows is still not proven.

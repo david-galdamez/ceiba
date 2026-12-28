@@ -466,3 +466,12 @@ The WAL magic is now `CEIBAWAL` (8 bytes, at offset 0). The rest of the header
 does not change. The text above keeps the old magic and is not edited. A WAL with
 the old magic is rejected with `BadMagic`. See
 [ADR 0020](0020-project-name.md).
+
+## Amendment 6 (2026-12-28): a missing WAL is an error
+
+"A missing WAL is recreated empty" (Consequences) now holds only for a database
+whose creation did not finish. In every other case `open` returns `MissingWal`.
+"Creating a database" has one more step: after the directory fsync, page 0 is
+written again with the `WAL_REQUIRED` flag and fsynced. `format_version` is 3,
+and `open` checks it before recovery. The header has no `checkpoint_lsn`. See
+[ADR 0023](0023-file-header-v3.md).

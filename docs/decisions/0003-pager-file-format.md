@@ -315,3 +315,10 @@ The database magic is now `CEIBADB\0` (8 bytes, ASCII `CEIBADB` followed by a
 zero byte), at the same offset. It is frozen with the file format. The text above
 keeps the old magic and is not edited. A file with the old magic is rejected with
 `BadMagic`. See [ADR 0020](0020-project-name.md).
+
+## Amendment (2026-12-28): file header version 3
+
+The reserved bytes 26 to 28 of page 0 are now `flags: u16`, and `format_version`
+is 3. The reserved-bytes rule of amendment e no longer covers them: a flag bit
+that this build does not know is an error. See
+[ADR 0023](0023-file-header-v3.md).
