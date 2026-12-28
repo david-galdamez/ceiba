@@ -1,11 +1,31 @@
 [package]
-name = "storage-engine-rs"
+name = "ceiba"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
 anyhow = "1"
+clap = { version = "4.6.7", features = ["derive"] }
+getrandom = { version = "0.4", features = ["std"] }
+serde = "1.0.229"
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+shlex = "2.0.1"
 thiserror = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "signal", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+
+[[bin]]
+name = "ceiba-repl"
+path = "src/main.rs"
+
+[[bin]]
+name = "ceiba-server"
+path = "src/bin/ceiba-server.rs"
+
+[[bin]]
+name = "ceiba-client"
+path = "src/bin/ceiba-client.rs"
 
 [lints.clippy]
 pedantic = { level = "deny", priority = -1 }
@@ -27,3 +47,7 @@ exit = "deny"
 as_conversions = "deny"
 allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"

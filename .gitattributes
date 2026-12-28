@@ -1,0 +1,3 @@
+# LF on every platform: string literals that span lines, and the tests that
+# compare them, must be the same bytes on Windows.
+* text=auto eol=lf
