@@ -7,8 +7,8 @@ use anyhow::{Result, ensure};
 use ceiba::storage::{
     pager::{
         disk::{Pager, PagerOptions},
-        error::PagerError,
-        file_header::FileHeader,
+        error::{PageError, PagerError},
+        file_header::{FORMAT_VERSION, FileHeader},
         page::{set_page_lsn, stamp_checksum},
         types::{PageId, PageSize},
     },
@@ -132,6 +132,74 @@ fn torn_page_zero_is_repaired_from_its_image() -> Result<()> {
     append(&path, &[(0, hdr(1))])?;
     patch(&path, 0, &[0xAB; 200])?;
     ensure!(Pager::open(&path).is_ok());
+    Ok(())
+}
+
+/// Gives the closed database at `path` another format version, with a valid
+/// checksum, and returns that version.
+fn set_other_version(path: &Path) -> Result<u16> {
+    let version = FORMAT_VERSION.wrapping_add(1);
+    let mut page = fs::read(path)?
+        .get(..PS)
+        .ok_or_else(|| anyhow::anyhow!("short file"))?
+        .to_vec();
+    page.get_mut(24..26)
+        .ok_or_else(|| anyhow::anyhow!("short page"))?
+        .copy_from_slice(&version.to_le_bytes());
+    stamp_checksum(&mut page)?;
+    patch(path, 0, &page)?;
+    Ok(version)
+}
+
+fn ensure_unsupported_version(path: &Path, expected: u16) -> Result<()> {
+    let result = Pager::open(path);
+    ensure!(
+        matches!(
+            &result,
+            Err(PagerError::Corrupted {
+                page,
+                source: PageError::UnsupportedVersion { version },
+            }) if *page == PageId::HEADER && *version == expected
+        ),
+        "got {:?}",
+        result.err()
+    );
+    Ok(())
+}
+
+#[test]
+fn unsupported_version_leaves_the_file_and_wal_untouched() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("t.db");
+    new_db(&path)?;
+    append(&path, &[(0, hdr(3)), (1, fill(1)), (2, fill(2))])?;
+    drop(Pager::open(&path)?);
+    let version = set_other_version(&path)?;
+    // A committed record that does not touch page 0, so replaying it would
+    // not restore the version.
+    append(&path, &[(1, fill(7))])?;
+    let db = fs::read(&path)?;
+    let wal = fs::read(wal_path(&path))?;
+    ensure!(wal.len() > HEADER_SIZE);
+
+    ensure_unsupported_version(&path, version)?;
+    ensure!(fs::read(&path)? == db, "the database file changed");
+    ensure!(fs::read(wal_path(&path))? == wal, "the WAL changed");
+    Ok(())
+}
+
+#[test]
+fn unsupported_version_does_not_create_a_wal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("t.db");
+    new_db(&path)?;
+    let version = set_other_version(&path)?;
+    fs::remove_file(wal_path(&path))?;
+    let db = fs::read(&path)?;
+
+    ensure_unsupported_version(&path, version)?;
+    ensure!(fs::read(&path)? == db, "the database file changed");
+    ensure!(!wal_path(&path).exists(), "a WAL was created");
     Ok(())
 }
 

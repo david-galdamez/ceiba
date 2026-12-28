@@ -127,23 +127,7 @@ impl FileHeader {
     pub fn decode(buffer: &[u8]) -> Result<Self, PageError> {
         let buffer = slice(buffer, 0, FILE_HEADER_END)?;
 
-        let magic = slice(buffer, OFF_MAGIC, MAGIC.len())?;
-        if magic != MAGIC {
-            return Err(PageError::BadMagic {
-                found: <[u8; MAGIC.len()]>::try_from(magic).map_err(|_| {
-                    PageError::OutOfBounds {
-                        len: MAGIC.len(),
-                        offset: OFF_MAGIC,
-                        buf_len: buffer.len(),
-                    }
-                })?,
-            });
-        }
-
-        let version = read_u16(buffer, OFF_VERSION)?;
-        if version != FORMAT_VERSION {
-            return Err(PageError::UnsupportedVersion { version });
-        }
+        check_magic_and_version(buffer)?;
 
         let file_header_page_size = read_u32(buffer, OFF_PAGE_SIZE)?;
         let page_size = PageSize::new(file_header_page_size)?;
@@ -201,4 +185,35 @@ impl FileHeader {
             catalog_root,
         })
     }
+}
+
+/// Checks the magic number, then the format version, of the header prefix in
+/// `buffer`. These are checks 2 and 3 of [`FileHeader::decode`].
+///
+/// Neither field ever changes in a file once it is written, so a torn write of
+/// page 0 cannot damage them: a matching magic with another version means a
+/// file from another format, not a damaged one.
+///
+/// # Errors
+///
+/// [`PageError::OutOfBounds`] if `buffer` is too short, [`PageError::BadMagic`],
+/// or [`PageError::UnsupportedVersion`].
+pub(super) fn check_magic_and_version(buffer: &[u8]) -> Result<(), PageError> {
+    let magic = slice(buffer, OFF_MAGIC, MAGIC.len())?;
+    if magic != MAGIC {
+        return Err(PageError::BadMagic {
+            found: <[u8; MAGIC.len()]>::try_from(magic).map_err(|_| PageError::OutOfBounds {
+                len: MAGIC.len(),
+                offset: OFF_MAGIC,
+                buf_len: buffer.len(),
+            })?,
+        });
+    }
+
+    let version = read_u16(buffer, OFF_VERSION)?;
+    if version != FORMAT_VERSION {
+        return Err(PageError::UnsupportedVersion { version });
+    }
+
+    Ok(())
 }

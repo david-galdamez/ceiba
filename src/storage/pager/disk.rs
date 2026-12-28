@@ -13,8 +13,8 @@ use std::{
 use crate::storage::{
     file_io::{read_exact_at, write_all_at},
     pager::{
-        error::PagerError,
-        file_header::FileHeader,
+        error::{PageError, PagerError},
+        file_header::{FileHeader, check_magic_and_version},
         freelist::{self, decode_free_page, encode_free_page},
         op::OpState,
         page::{set_page_lsn, stamp_checksum, verify_checksum},
@@ -446,15 +446,18 @@ impl Pager {
     /// The file is locked exclusively first, before the WAL is touched. The
     /// checks then run in this order, and the first one that fails is returned:
     ///
-    /// - [`PagerError::Locked`] if another pager or process holds the lock.
-    /// - [`PagerError::Wal`] if the WAL header is corrupt or its page size
-    ///   differs from the database's. Checked first, during recovery.
     /// - [`PagerError::Io`] if the file does not exist, cannot be opened for
-    ///   reading and writing, or a read fails.
+    ///   reading and writing, or (at any later step) a read fails.
+    /// - [`PagerError::Locked`] if another pager or process holds the lock.
+    /// - [`PagerError::Corrupted`] with page 0 and
+    ///   [`PageError::UnsupportedVersion`] if the magic number matches but the
+    ///   format version does not. Checked before recovery, so neither the file
+    ///   nor its WAL is changed or created.
+    /// - [`PagerError::Wal`] if the WAL header is corrupt or its page size
+    ///   differs from the database's. Checked during recovery.
     /// - [`PagerError::FileTooSmall`] if the file is shorter than 512 bytes.
     /// - [`PagerError::Corrupted`] with page 0 if the file header does not
-    ///   decode (bad magic, unsupported version, invalid page size, or
-    ///   contradictory fields).
+    ///   decode (bad magic, invalid page size, or contradictory fields).
     /// - [`PagerError::FileSizeMismatch`] if the file length is not
     ///   `page_count * page_size`.
     /// - [`PagerError::Corrupted`] with page 0 and
@@ -464,6 +467,10 @@ impl Pager {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         lock_exclusive(&file)?;
         let sync_mode = SyncMode::Full;
+
+        // Before anything touches the WAL: replaying it into a file of another
+        // format would damage both.
+        reject_unsupported_version(&file)?;
 
         // Recovery runs before the checks below: replay may repair a torn
         // page 0 or fix the file length (ADR 0006, "Recovery").
@@ -1465,6 +1472,25 @@ fn lock_exclusive(file: &File) -> Result<(), PagerError> {
         Ok(()) => Ok(()),
         Err(TryLockError::WouldBlock) => Err(PagerError::Locked),
         Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+/// Fails if `file` is a database of another format version. Every other state
+/// of page 0 passes, including a short file, a bad magic number, and torn
+/// fields: recovery may repair those, and the checks after it report the rest.
+fn reject_unsupported_version(file: &File) -> Result<(), PagerError> {
+    let mut prefix = [0u8; 512];
+    match read_exact_at(file, &mut prefix, 0) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    match check_magic_and_version(&prefix) {
+        Err(source @ PageError::UnsupportedVersion { .. }) => Err(PagerError::Corrupted {
+            page: PageId::new(0),
+            source,
+        }),
+        _ => Ok(()),
     }
 }
 
