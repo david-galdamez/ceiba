@@ -81,7 +81,8 @@ const ZERO_PAGE_512_CRC: u32 = 0x0FBB_6D54;
 // File header offsets inside page 0, written here independently of the code.
 const OFF_MAGIC: u64 = 16;
 const OFF_VERSION: u64 = 24;
-const OFF_RESERVED: u64 = 26;
+/// First reserved byte after the file header fields.
+const OFF_RESERVED: u64 = 48;
 const OFF_PAGE_SIZE: u64 = 28;
 const OFF_PAGE_COUNT: u64 = 32;
 

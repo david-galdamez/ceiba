@@ -1,7 +1,7 @@
 //! Tests for the database file header (`storage::pager::file_header`, step 5).
 //!
 //! The byte layout is documented in `src/storage/pager/file_header.rs` and in
-//! ADR 0003. These tests check:
+//! ADR 0003 and ADR 0023. These tests check:
 //!
 //! - `encode` writes every field at its offset, zeroes the rest of the page
 //!   from offset 4, and never touches the checksum.
@@ -12,6 +12,8 @@
 //!   version, page size, page type, field rules. A file that is not a database
 //!   says so before anything else, and no field after the version is trusted
 //!   until the version is known.
+//! - The only known flag bit is `WAL_REQUIRED` (bit 0). `decode` rejects
+//!   every other bit.
 //! - The field rules accept exactly the combinations ADR 0003 allows. A
 //!   property test checks every small `(page_count, head, count)`.
 //! - Random bytes never make `decode` panic.
@@ -28,7 +30,7 @@ use proptest::prelude::*;
 const OFF_PAGE_TYPE: usize = 4;
 const OFF_MAGIC: usize = 16;
 const OFF_VERSION: usize = 24;
-const OFF_RESERVED: usize = 26;
+const OFF_FLAGS: usize = 26;
 const OFF_PAGE_SIZE: usize = 28;
 const OFF_PAGE_COUNT: usize = 32;
 const OFF_FREELIST_HEAD: usize = 36;
@@ -46,6 +48,7 @@ fn sample() -> anyhow::Result<FileHeader> {
         freelist_head: Some(PageId::new(5)),
         freelist_count: 2,
         catalog_root: None,
+        wal_required: false,
     })
 }
 
@@ -88,7 +91,7 @@ fn page_with_counts(page_count: u32, head: u32, count: u32) -> anyhow::Result<Ve
 #[test]
 fn constants_match_adr() {
     assert_eq!(&MAGIC, b"CEIBADB\0");
-    assert_eq!(FORMAT_VERSION, 2);
+    assert_eq!(FORMAT_VERSION, 3);
     assert_eq!(FILE_HEADER_END, 48);
 }
 
@@ -101,6 +104,7 @@ fn new_header_describes_an_empty_database() -> anyhow::Result<()> {
     ensure!(header.freelist_head.is_none(), "free list must be empty");
     ensure!(header.freelist_count == 0, "free list count must be 0");
     ensure!(header.catalog_root.is_none(), "a new file has no catalog");
+    ensure!(!header.wal_required, "a new header does not require a WAL");
     Ok(())
 }
 
@@ -124,13 +128,47 @@ fn encode_writes_every_field_at_its_offset() -> anyhow::Result<()> {
     expect(5, &[0, 0, 0])?; // reserved
     expect(8, &[0; 8])?; // LSN
     expect(OFF_MAGIC, b"CEIBADB\0")?;
-    expect(OFF_VERSION, &[0x02, 0x00])?;
-    expect(OFF_RESERVED, &[0x00, 0x00])?;
+    expect(OFF_VERSION, &[0x03, 0x00])?;
+    expect(OFF_FLAGS, &[0x00, 0x00])?;
     expect(OFF_PAGE_SIZE, &[0x00, 0x10, 0x00, 0x00])?; // 4096
     expect(OFF_PAGE_COUNT, &[0x07, 0x00, 0x00, 0x00])?;
     expect(OFF_FREELIST_HEAD, &[0x05, 0x00, 0x00, 0x00])?;
     expect(OFF_FREELIST_COUNT, &[0x02, 0x00, 0x00, 0x00])?;
     expect(OFF_CATALOG_ROOT, &[0x00, 0x00, 0x00, 0x00])?; // none
+    Ok(())
+}
+
+#[test]
+fn encode_writes_exact_bytes_with_the_flag_off_and_on() -> anyhow::Result<()> {
+    for (wal_required, flag_byte) in [(false, 0x00), (true, 0x01)] {
+        let header = FileHeader {
+            wal_required,
+            ..sample()?
+        };
+        // Start from garbage, so every byte below was written by encode.
+        let mut buf = vec![0xAAu8; FILE_HEADER_END];
+        header.encode(&mut buf)?;
+        #[rustfmt::skip]
+        let expected: [u8; FILE_HEADER_END] = [
+            0xAA, 0xAA, 0xAA, 0xAA, // checksum, untouched
+            1, 0, 0, 0,             // page type, reserved
+            0, 0, 0, 0, 0, 0, 0, 0, // LSN
+            b'C', b'E', b'I', b'B', b'A', b'D', b'B', 0, // magic
+            3, 0,                   // format_version
+            flag_byte, 0,           // flags
+            0, 0x10, 0, 0,          // page_size
+            7, 0, 0, 0,             // page_count
+            5, 0, 0, 0,             // freelist_head
+            2, 0, 0, 0,             // freelist_count
+            0, 0, 0, 0,             // catalog_root
+        ];
+        ensure!(
+            buf == expected,
+            "wal_required {wal_required}: got {buf:02x?}"
+        );
+        let decoded = FileHeader::decode(&buf)?;
+        ensure!(decoded == header, "got {decoded:?}");
+    }
     Ok(())
 }
 
@@ -158,8 +196,11 @@ fn encode_zeroes_everything_after_checksum_except_fields() -> anyhow::Result<()>
         tail.iter().all(|b| *b == 0),
         "bytes after the file header must be zero"
     );
-    let reserved = buf.get(OFF_RESERVED..OFF_PAGE_SIZE).context("reserved")?;
-    ensure!(reserved == [0, 0], "reserved bytes 26..28 must be zero");
+    let flags = buf.get(OFF_FLAGS..OFF_PAGE_SIZE).context("flags")?;
+    ensure!(
+        flags == [0, 0],
+        "no flag is set, so bytes 26..28 must be zero"
+    );
     let common_reserved = buf.get(5..8).context("common reserved")?;
     ensure!(
         common_reserved == [0, 0, 0],
@@ -269,7 +310,6 @@ fn decode_ignores_checksum_lsn_and_reserved_bytes() -> anyhow::Result<()> {
     write_bytes(&mut buf, 0, &[0xDE, 0xAD, 0xBE, 0xEF])?; // never stamped
     set_page_lsn(&mut buf, 99)?;
     write_bytes(&mut buf, 5, &[0xFF; 3])?;
-    write_bytes(&mut buf, OFF_RESERVED, &[0xFF; 2])?;
     write_u8(&mut buf, FILE_HEADER_END, 0xFF)?;
     let decoded = FileHeader::decode(&buf)?;
     ensure!(decoded == header, "got {decoded:?}");
@@ -302,7 +342,7 @@ fn bad_magic_reports_bytes_found() -> anyhow::Result<()> {
 
 #[test]
 fn unsupported_version_is_rejected() -> anyhow::Result<()> {
-    for version in [0, 1, 3, u16::MAX] {
+    for version in [0, 1, 2, 4, u16::MAX] {
         let mut buf = sample_page()?;
         write_u16(&mut buf, OFF_VERSION, version)?;
         let result = FileHeader::decode(&buf);
@@ -310,6 +350,34 @@ fn unsupported_version_is_rejected() -> anyhow::Result<()> {
             result == Err(PageError::UnsupportedVersion { version }),
             "version {version}: got {result:?}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn version_2_header_is_rejected() -> anyhow::Result<()> {
+    // Version 2 had zeros at offset 26. Its layout is otherwise the same, and
+    // it is still refused (ADR 0023).
+    let mut buf = sample_page()?;
+    write_u16(&mut buf, OFF_VERSION, 2)?;
+    let result = FileHeader::decode(&buf);
+    ensure!(
+        result == Err(PageError::UnsupportedVersion { version: 2 }),
+        "got {result:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn unknown_flag_bits_are_rejected() -> anyhow::Result<()> {
+    for bit in 1..u16::BITS {
+        let unknown = 1u16.checked_shl(bit).context("shift overflow")?;
+        for wal_required in [0, 1] {
+            let flags = unknown | wal_required;
+            let mut buf = sample_page()?;
+            write_u16(&mut buf, OFF_FLAGS, flags)?;
+            assert_corrupt(&buf, &format!("flags {flags:#06x}"))?;
+        }
     }
     Ok(())
 }
@@ -505,7 +573,7 @@ fn catalog_root_past_the_end_is_corrupt() -> anyhow::Result<()> {
 fn magic_is_checked_before_version() -> anyhow::Result<()> {
     let mut buf = sample_page()?;
     write_bytes(&mut buf, OFF_MAGIC, &[0; 8])?;
-    write_u16(&mut buf, OFF_VERSION, 3)?;
+    write_u16(&mut buf, OFF_VERSION, 4)?;
     let result = FileHeader::decode(&buf);
     ensure!(
         matches!(result, Err(PageError::BadMagic { .. })),
@@ -517,11 +585,11 @@ fn magic_is_checked_before_version() -> anyhow::Result<()> {
 #[test]
 fn version_is_checked_before_page_size() -> anyhow::Result<()> {
     let mut buf = sample_page()?;
-    write_u16(&mut buf, OFF_VERSION, 3)?;
+    write_u16(&mut buf, OFF_VERSION, 4)?;
     write_u32(&mut buf, OFF_PAGE_SIZE, 1000)?;
     let result = FileHeader::decode(&buf);
     ensure!(
-        result == Err(PageError::UnsupportedVersion { version: 3 }),
+        result == Err(PageError::UnsupportedVersion { version: 4 }),
         "got {result:?}"
     );
     Ok(())
@@ -566,10 +634,11 @@ fn any_valid_header() -> impl Strategy<Value = FileHeader> {
         any::<u32>(),
         any::<u32>(),
         prop::option::of(any::<u32>()),
+        any::<bool>(),
     )
         .prop_filter_map(
             "invalid page size",
-            |(size, page_count, has_free, head_seed, count_seed, root_seed)| {
+            |(size, page_count, has_free, head_seed, count_seed, root_seed, wal_required)| {
                 let page_size = PageSize::new(size).ok()?;
                 // Pages 1..page_count can be free: there are page_count - 1 of them.
                 let free_pages = page_count.saturating_sub(1);
@@ -593,6 +662,7 @@ fn any_valid_header() -> impl Strategy<Value = FileHeader> {
                     freelist_head,
                     freelist_count,
                     catalog_root,
+                    wal_required,
                 })
             },
         )
