@@ -145,6 +145,8 @@ cargo test
   with every change to the WAL, recovery or write order.
 - The CI pipeline in the git repository runs the same checks. A red CI is never
   merged.
+- The Rust version is pinned in `rust-toolchain.toml`. Raise it on purpose, in
+  its own commit, which also fixes any new clippy warnings.
 
 ## 7. Architecture Decision Records (ADRs)
 

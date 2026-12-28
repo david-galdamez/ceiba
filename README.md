@@ -266,7 +266,8 @@ implementations (for example an LSM-Tree) can be tried later.
 
 ## Getting started
 
-Requirements: a recent stable Rust toolchain (edition 2024).
+Requirements: [rustup](https://rustup.rs). The `rust-toolchain.toml` file pins
+the Rust version. rustup installs it on first use.
 
 ```bash
 cargo build
