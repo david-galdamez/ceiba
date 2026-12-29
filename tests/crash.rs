@@ -32,6 +32,9 @@
 //! | S8    | crash in the middle of the recovery replay                | state `n`                      |
 //! | S9    | torn WAL header: out of scope (assumed atomic)            | see `tests/wal_recovery.rs`    |
 //! | S10   | crash in `Pager::create`, WAL shorter than 32 bytes       | known limit (roadmap)          |
+//! | S11   | crash in `create`: page 0 without `WAL_REQUIRED`, no WAL  | empty database, flag set       |
+//! | S12   | crash in `create`: page 0 without the flag, empty WAL     | empty database, flag set       |
+//! | S13   | `create` finished: page 0 with the flag, empty WAL        | empty database, unchanged      |
 //!
 //! Also: a corrupt record drops itself and every later one, a database written
 //! after recovering a torn tail survives a second crash, and a page torn
@@ -64,7 +67,8 @@ use ceiba::storage::btree::overflow::overflow_capacity;
 use ceiba::storage::btree::{BTree, verify_file};
 use ceiba::storage::pager::disk::Pager;
 use ceiba::storage::pager::error::{PageError, PagerError};
-use ceiba::storage::pager::page::verify_checksum;
+use ceiba::storage::pager::file_header::FileHeader;
+use ceiba::storage::pager::page::{stamp_checksum, verify_checksum};
 use ceiba::storage::pager::types::PageId;
 use ceiba::storage::wal::error::WalError;
 use ceiba::storage::wal::format::{LogReader, WalHeader};
@@ -817,4 +821,161 @@ fn torn_page_outside_the_wal_is_detected() -> Result<()> {
         })) => Ok(()),
         other => Err(anyhow!("expected a checksum error, got {other:?}")),
     }
+}
+
+/// Page 0 of a new database, as `create` writes it before and after the WAL.
+fn new_page_zero(wal_required: bool) -> Result<Vec<u8>> {
+    let mut header = FileHeader::new(page_size()?);
+    header.wal_required = wal_required;
+    let mut page = vec![0u8; PAGE_SIZE];
+    header.encode(&mut page)?;
+    stamp_checksum(&mut page)?;
+    Ok(page)
+}
+
+/// A WAL without records.
+fn empty_wal() -> Result<Vec<u8>> {
+    let mut wal = vec![0u8; WAL_HEADER];
+    WalHeader {
+        page_size: page_size()?,
+        base_lsn: 0,
+    }
+    .encode(wal.get_mut(..WAL_HEADER).context("header")?)?;
+    Ok(wal)
+}
+
+/// Whether the `flags` field (offset 26) of this page 0 is `WAL_REQUIRED`.
+fn flagged(page: &[u8]) -> bool {
+    page.get(26..28) == Some(&[1, 0])
+}
+
+/// Checks the flag and the checksum of page 0 in the closed database at `path`.
+fn ensure_flag_on_disk(path: &Path) -> Result<()> {
+    let db = fs::read(path)?;
+    let page = db.get(..PAGE_SIZE).context("short file")?;
+    ensure!(flagged(page), "the flag is not on disk");
+    verify_checksum(page)?;
+    Ok(())
+}
+
+/// Allocates a page, fills it with `byte` and returns its id.
+fn put_page(pager: &mut Pager, byte: u8) -> Result<PageId> {
+    let id = pager.allocate_page()?;
+    pager.write_page(id, &mut vec![byte; PAGE_SIZE])?;
+    Ok(id)
+}
+
+#[test]
+fn every_crash_state_of_create_opens_and_gets_the_flag() -> Result<()> {
+    let states = [
+        ("S11", false, None),
+        ("S12", false, Some(empty_wal()?)),
+        ("S13", true, Some(empty_wal()?)),
+    ];
+    for (name, wal_required, wal) in states {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("c.db");
+        let db = new_page_zero(wal_required)?;
+        fs::write(&path, &db)?;
+        if let Some(wal) = &wal {
+            fs::write(wal_path(&path), wal)?;
+        }
+
+        let pager = Pager::open(&path).with_context(|| format!("{name}: open"))?;
+        ensure!(pager.horizon()?.header.wal_required, "{name}: horizon");
+        drop(pager);
+        ensure_flag_on_disk(&path).with_context(|| name)?;
+        if wal_required {
+            ensure!(fs::read(&path)? == db, "{name}: the file changed");
+        }
+
+        let mut pager = Pager::open(&path)?;
+        let id = put_page(&mut pager, 7)?;
+        drop(pager);
+        ensure_flag_on_disk(&path).with_context(|| name)?;
+        let pager = Pager::open(&path)?;
+        let mut page = vec![0u8; PAGE_SIZE];
+        pager.read_page(id, &mut page)?;
+        ensure!(page.last() == Some(&7), "{name}: the commit was lost");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unfinished_creation_requires_its_wal_once_opened() -> Result<()> {
+    for wal in [None, Some(empty_wal()?)] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("c.db");
+        fs::write(&path, new_page_zero(false)?)?;
+        if let Some(wal) = &wal {
+            fs::write(wal_path(&path), wal)?;
+        }
+        drop(Pager::open(&path)?);
+
+        fs::remove_file(wal_path(&path))?;
+        let db = fs::read(&path)?;
+        let result = Pager::open(&path);
+        ensure!(
+            matches!(result, Err(PagerError::MissingWal { .. })),
+            "got {:?}",
+            result.err()
+        );
+        ensure!(fs::read(&path)? == db, "the database file changed");
+        ensure!(!wal_path(&path).exists(), "a WAL was created");
+    }
+    Ok(())
+}
+
+/// Every kind of change to the file header, committed to `pager`.
+fn change_header(pager: &mut Pager) -> Result<()> {
+    let first = put_page(pager, 1)?;
+    let second = put_page(pager, 2)?;
+    pager.free_page(first)?;
+    pager.set_catalog_root(Some(second))?;
+    pager.atomic(|p| -> Result<()> {
+        put_page(p, 3)?;
+        put_page(p, 4)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn the_wal_required_flag_survives_changes_checkpoints_and_recovery() -> Result<()> {
+    let (_dir, path) = temp_db()?;
+    let mut pager = new_pager(&path)?;
+    pager.set_checkpoint_threshold(u64::MAX);
+    change_header(&mut pager)?;
+    pager.checkpoint()?;
+    drop(pager);
+    ensure_flag_on_disk(&path).context("after the checkpoint")?;
+
+    // A pinned snapshot defers the checkpoint of `drop`, so the commits stay
+    // in the WAL, as after a crash.
+    let mut pager = Pager::open(&path)?;
+    pager.set_checkpoint_threshold(u64::MAX);
+    let reader = pager.read_handle();
+    let snapshot = reader.snapshot()?;
+    change_header(&mut pager)?;
+    drop(pager);
+    drop((snapshot, reader));
+
+    // Every page 0 that recovery replays carries the flag. Without this check,
+    // `open` would set a lost flag again and hide it.
+    let wal = fs::read(wal_path(&path))?;
+    let mut headers = 0usize;
+    for record in LogReader::new(&wal)? {
+        for (_, image) in record.pages().filter(|(id, _)| *id == PageId::HEADER) {
+            ensure!(flagged(image), "a page 0 image lost the flag");
+            headers = headers.saturating_add(1);
+        }
+    }
+    ensure!(headers > 0, "no page 0 image in the WAL");
+
+    let pager = Pager::open(&path)?;
+    ensure!(pager.recovery_report().records > 0, "nothing was recovered");
+    ensure!(pager.horizon()?.header.wal_required);
+    drop(pager);
+    ensure_flag_on_disk(&path).context("after recovery")?;
+    drop(Pager::open(&path)?);
+    ensure_flag_on_disk(&path).context("after reopening")
 }

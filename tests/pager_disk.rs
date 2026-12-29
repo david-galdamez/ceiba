@@ -213,10 +213,11 @@ fn create_writes_a_valid_file_header() -> anyhow::Result<()> {
     let page0 = raw_page(&path, 512, 0)?;
     ensure!(raw_checksum_ok(&page0)?, "page 0 checksum is not stamped");
     let header = FileHeader::decode(&page0)?;
-    ensure!(
-        header == FileHeader::new(PageSize::new(512)?),
-        "got {header:?}"
-    );
+    let expected = FileHeader {
+        wal_required: true,
+        ..FileHeader::new(PageSize::new(512)?)
+    };
+    ensure!(header == expected, "got {header:?}");
     Ok(())
 }
 

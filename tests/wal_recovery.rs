@@ -49,6 +49,8 @@ fn header_image(lsn: u64, page_count: u32) -> Result<Vec<u8>> {
     let mut img = vec![0u8; PS];
     let mut h = FileHeader::new(ps()?);
     h.page_count = page_count;
+    // Every committed image of page 0 carries the flag (ADR 0023).
+    h.wal_required = true;
     h.encode(&mut img)?;
     set_page_lsn(&mut img, lsn)?;
     stamp_checksum(&mut img)?;
@@ -238,17 +240,114 @@ fn wal_page_size_mismatch_is_reported() -> Result<()> {
     Ok(())
 }
 
+/// Removes the WAL of the closed database at `path`, then checks that `open`
+/// refuses it with `MissingWal` and neither changes nor creates a file.
+fn ensure_refused_without_wal(path: &Path) -> Result<()> {
+    fs::remove_file(wal_path(path))?;
+    let db = fs::read(path)?;
+    let result = Pager::open(path);
+    ensure!(
+        matches!(&result, Err(PagerError::MissingWal { wal }) if *wal == wal_path(path)),
+        "got {:?}",
+        result.err()
+    );
+    ensure!(fs::read(path)? == db, "the database file changed");
+    ensure!(!wal_path(path).exists(), "a WAL was created");
+    Ok(())
+}
+
 #[test]
-fn phase2_file_without_wal_gets_one() -> Result<()> {
+fn finished_database_without_its_wal_is_refused() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("t.db");
     new_db(&path)?;
-    fs::remove_file(wal_path(&path))?;
-    let pager = Pager::open(&path)?;
-    ensure!(pager.recovery_report() == RecoveryReport::default());
-    ensure!(wal_len(&path)? == 32);
-    ensure!(pager.wal().header().page_size == ps()?);
+    ensure_refused_without_wal(&path)
+}
+
+#[test]
+fn database_with_commits_only_in_the_wal_is_refused_without_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("t.db");
+    new_db(&path)?;
+    append(&path, &[(0, hdr(3)), (1, fill(1)), (2, fill(2))])?;
+    ensure!(
+        fs::metadata(&path)?.len() == 512,
+        "the commit is in the file"
+    );
+    ensure_refused_without_wal(&path)
+}
+
+/// Writes `db` as a database without a WAL, then checks that `open` fails with
+/// `expected` and neither changes nor creates a file.
+fn ensure_no_wal_is_created(
+    path: &Path,
+    db: &[u8],
+    expected: fn(&PagerError) -> bool,
+) -> Result<()> {
+    fs::write(path, db)?;
+    let result = Pager::open(path);
+    ensure!(
+        matches!(&result, Err(e) if expected(e)),
+        "got {:?}",
+        result.err()
+    );
+    ensure!(fs::read(path)? == db, "the database file changed");
+    ensure!(!wal_path(path).exists(), "a WAL was created");
     Ok(())
+}
+
+fn is_bad_page_zero_checksum(e: &PagerError) -> bool {
+    matches!(
+        e,
+        PagerError::Corrupted {
+            page: PageId::HEADER,
+            source: PageError::ChecksumMismatch { .. },
+        }
+    )
+}
+
+#[test]
+fn damaged_unflagged_page_zero_does_not_create_a_wal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("t.db");
+
+    // An unfinished creation whose page 0 is damaged past the header fields.
+    let mut page = vec![0u8; PS];
+    FileHeader::new(ps()?).encode(&mut page)?;
+    stamp_checksum(&mut page)?;
+    *page
+        .get_mut(PS - 1)
+        .ok_or_else(|| anyhow::anyhow!("short page"))? ^= 0xFF;
+    ensure_no_wal_is_created(&path, &page, is_bad_page_zero_checksum)?;
+
+    // A finished database where the damage cleared the flag.
+    let other = dir.path().join("u.db");
+    new_db(&other)?;
+    fs::remove_file(wal_path(&other))?;
+    let mut page = fs::read(&other)?;
+    *page
+        .get_mut(26)
+        .ok_or_else(|| anyhow::anyhow!("short page"))? = 0;
+    ensure_no_wal_is_created(&other, &page, is_bad_page_zero_checksum)
+}
+
+#[test]
+fn unflagged_file_shorter_than_a_page_does_not_create_a_wal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("t.db");
+    let mut page = vec![0u8; 1024];
+    FileHeader::new(PageSize::new(1024)?).encode(&mut page)?;
+    stamp_checksum(&mut page)?;
+    page.truncate(PS);
+    ensure_no_wal_is_created(&path, &page, |e| {
+        matches!(
+            e,
+            PagerError::FileSizeMismatch {
+                expected: 1024,
+                actual: 512
+            }
+        )
+    })
 }
 
 #[test]

@@ -261,7 +261,11 @@ pub const fn classify_pager(e: &PagerError) -> ErrorCode {
         PagerError::Locked => ErrorCode::Locked,
         PagerError::Io(_) => ErrorCode::Io,
         PagerError::Wal(w) => classify_wal(w),
-        PagerError::Format(_)
+        // Only seen while opening a file, never inside a request. Version 1 is
+        // frozen (ADR 0018), and `Corrupt` is the closest code: the database
+        // on disk is incomplete, and a retry cannot help.
+        PagerError::MissingWal { .. }
+        | PagerError::Format(_)
         | PagerError::Corrupted { .. }
         | PagerError::PageOutOfBounds { .. }
         | PagerError::FileTooSmall { .. }

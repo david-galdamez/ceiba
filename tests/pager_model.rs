@@ -111,7 +111,7 @@ impl Model {
             freelist_head: self.free.last().map(|&id| PageId::new(id)),
             freelist_count: u32::try_from(self.free.len())?,
             catalog_root: None,
-            wal_required: false,
+            wal_required: true,
         })
     }
 
