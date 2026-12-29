@@ -15,7 +15,7 @@ use ceiba::storage::{
     wal::{
         error::WalError,
         format::{HEADER_SIZE, WalHeader, encode_record},
-        log::{Wal, wal_path},
+        log::{SyncMode, Wal, wal_path},
         recovery::RecoveryReport,
     },
 };
@@ -74,7 +74,7 @@ fn append(path: &Path, pages: &[(u32, Builder)]) -> Result<()> {
         ps()?,
         imgs.iter().map(|(id, i)| (*id, i.as_slice())),
     )?;
-    wal.append(&rec, ceiba::storage::wal::log::SyncMode::Off)?;
+    wal.append(&rec, SyncMode::Off)?;
     Ok(())
 }
 
@@ -420,5 +420,143 @@ fn crashed_checkpoint_reset_replays_nothing() -> Result<()> {
     ensure!(pager.page_count() == 1);
     ensure!(fs::metadata(&path)?.len() == 512);
     ensure!(wal_len(&path)? == 32);
+    Ok(())
+}
+
+/// The 512-byte pager at `path` holds page 1 filled with `fill`, checkpointed,
+/// and then loses its WAL.
+fn checkpointed_db_without_wal(path: &Path, fill: u8) -> Result<()> {
+    let mut pager = Pager::create(path, PagerOptions { page_size: ps()? })?;
+    let id = pager.allocate_page()?;
+    let mut page = vec![fill; PS];
+    pager.write_page(id, &mut page)?;
+    pager.checkpoint()?;
+    drop(pager);
+    fs::remove_file(wal_path(path))?;
+    Ok(())
+}
+
+#[test]
+fn recreated_wal_opens_the_last_checkpoint_and_takes_new_commits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("t.db");
+    checkpointed_db_without_wal(&path, 7)?;
+    let db = fs::read(&path)?;
+
+    Pager::recreate_wal(&path)?;
+    ensure!(fs::read(&path)? == db, "the database file changed");
+    ensure!(wal_len(&path)? == 32);
+
+    let mut pager = Pager::open(&path)?;
+    let mut buf = vec![0u8; PS];
+    pager.read_page(PageId::new(1), &mut buf)?;
+    ensure!(buf.get(100) == Some(&7));
+    let id = pager.allocate_page()?;
+    let mut page = vec![9u8; PS];
+    pager.write_page(id, &mut page)?;
+    drop(pager);
+
+    let pager = Pager::open(&path)?;
+    pager.read_page(id, &mut buf)?;
+    ensure!(buf.get(100) == Some(&9));
+    Ok(())
+}
+
+#[test]
+fn recreate_refuses_an_existing_wal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("t.db");
+    new_db(&path)?;
+    append(&path, &[(0, hdr(2)), (1, fill(1))])?;
+    let db = fs::read(&path)?;
+    let wal = fs::read(wal_path(&path))?;
+
+    ensure!(matches!(
+        Pager::recreate_wal(&path),
+        Err(PagerError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists
+    ));
+    ensure!(fs::read(&path)? == db, "the database file changed");
+    ensure!(fs::read(wal_path(&path))? == wal, "the WAL changed");
+    Ok(())
+}
+
+#[test]
+fn recreate_does_not_create_a_database() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("t.db");
+    ensure!(matches!(
+        Pager::recreate_wal(&path),
+        Err(PagerError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound
+    ));
+    ensure!(!path.exists());
+    ensure!(!wal_path(&path).exists());
+    Ok(())
+}
+
+/// Writes `db` without a WAL and checks that `recreate_wal` fails with the
+/// error that `open` gives for the same file next to an empty WAL, and that
+/// it neither changes nor creates a file.
+fn ensure_recreate_fails_like_open(path: &Path, db: &[u8]) -> Result<()> {
+    fs::write(path, db)?;
+    drop(Wal::create(&wal_path(path), ps()?, SyncMode::Off)?);
+    let expected = match Pager::open(path) {
+        Err(e) => format!("{e:?}"),
+        Ok(_) => anyhow::bail!("open accepted the file"),
+    };
+    fs::remove_file(wal_path(path))?;
+
+    let result = Pager::recreate_wal(path);
+    ensure!(
+        matches!(&result, Err(e) if format!("{e:?}") == expected),
+        "expected {expected}, got {result:?}"
+    );
+    ensure!(fs::read(path)? == db, "the database file changed");
+    ensure!(!wal_path(path).exists(), "a WAL was created");
+    Ok(())
+}
+
+#[test]
+fn recreate_refuses_a_file_that_open_refuses() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("t.db");
+    checkpointed_db_without_wal(&path, 7)?;
+    let good = fs::read(&path)?;
+
+    // Damaged page 0, past the header fields.
+    let mut damaged = good.clone();
+    *damaged
+        .get_mut(PS - 1)
+        .ok_or_else(|| anyhow::anyhow!("short file"))? ^= 0xFF;
+    ensure_recreate_fails_like_open(&path, &damaged)?;
+
+    // A page too few, extra bytes, and less than the header prefix.
+    let short = good
+        .get(..PS)
+        .ok_or_else(|| anyhow::anyhow!("short file"))?;
+    ensure_recreate_fails_like_open(&path, short)?;
+    let mut long = good.clone();
+    long.push(0);
+    ensure_recreate_fails_like_open(&path, &long)?;
+    let tiny = good
+        .get(..100)
+        .ok_or_else(|| anyhow::anyhow!("short file"))?;
+    ensure_recreate_fails_like_open(&path, tiny)?;
+
+    fs::write(&path, &good)?;
+    set_other_version(&path)?;
+    let other = fs::read(&path)?;
+    ensure_recreate_fails_like_open(&path, &other)
+}
+
+#[test]
+fn recreate_refuses_a_locked_database() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("t.db");
+    let pager = Pager::create(&path, PagerOptions { page_size: ps()? })?;
+    ensure!(matches!(
+        Pager::recreate_wal(&path),
+        Err(PagerError::Locked)
+    ));
+    drop(pager);
     Ok(())
 }

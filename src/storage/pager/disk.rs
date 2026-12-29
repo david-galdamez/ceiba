@@ -511,37 +511,7 @@ impl Pager {
         let mut wal_buf = Vec::new();
         let recovery = recover(&file, &mut wal, sync_mode, &mut wal_buf)?;
 
-        let file_len = file.metadata()?.len();
-        if file_len < u64::from(PageSize::MIN) {
-            return Err(PagerError::FileTooSmall { len: file_len });
-        }
-
-        let mut buffer = [0u8; 512];
-        // We read the first page to get the FileHeader so we use the 0 offset
-        read_exact_at(&file, &mut buffer, 0)?;
-
-        let mut file_header = FileHeader::decode(&buffer).map_err(|e| PagerError::Corrupted {
-            page: PageId::new(0),
-            source: e,
-        })?;
-
-        let page_count = u64::from(file_header.page_count);
-        let page_size = u64::from(file_header.page_size.get());
-        let expected_file_size = page_count.saturating_mul(page_size);
-
-        if file_len != expected_file_size {
-            return Err(PagerError::FileSizeMismatch {
-                expected: expected_file_size,
-                actual: file_len,
-            });
-        }
-
-        let mut scratch = vec![0u8; file_header.page_size.as_usize()].into_boxed_slice();
-        read_exact_at(&file, &mut scratch, 0)?;
-        verify_checksum(&scratch).map_err(|e| PagerError::Corrupted {
-            page: PageId::new(0),
-            source: e,
-        })?;
+        let (mut file_header, mut scratch) = check_database_file(&file)?;
 
         // The creation did not finish (ADR 0023). The crash may have come
         // before the directory fsync, so it runs again before the flag says
@@ -569,6 +539,50 @@ impl Pager {
             op: None,
             wal_buf: Vec::new(),
         })
+    }
+
+    /// Creates an empty WAL for the database at `path`, which lost it, and
+    /// **accepts that commits may be lost** (ADR 0023, "Recreating the WAL by
+    /// hand"). The database file is not written and not created. Call
+    /// [`Pager::open`] afterwards, as usual.
+    ///
+    /// Lost: every commit that was only in the old WAL, that is, every commit
+    /// after the last checkpoint. If the WAL was lost in the middle of a
+    /// checkpoint, the file can also hold a mix of old and new pages, so the
+    /// caller should verify the database after opening it.
+    ///
+    /// # Errors
+    ///
+    /// Nothing is created or changed on any of these, checked in this order:
+    ///
+    /// - [`PagerError::Io`] with [`std::io::ErrorKind::NotFound`] if the
+    ///   database file does not exist.
+    /// - [`PagerError::Locked`] if another pager or process holds the lock.
+    /// - [`PagerError::Corrupted`] with
+    ///   [`PageError::UnsupportedVersion`] for another format version.
+    /// - [`PagerError::Io`] with [`std::io::ErrorKind::AlreadyExists`] if the
+    ///   WAL is there.
+    /// - The errors [`Pager::open`] returns for a database file it cannot open:
+    ///   [`PagerError::FileTooSmall`], [`PagerError::Corrupted`] for a header
+    ///   that does not decode, [`PagerError::FileSizeMismatch`], and
+    ///   [`PagerError::Corrupted`] for a wrong checksum of page 0.
+    ///
+    /// After those checks, [`PagerError::Wal`] if creating the WAL fails, or
+    /// [`PagerError::Io`] if the directory fsync fails.
+    pub fn recreate_wal(path: &Path) -> Result<(), PagerError> {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        lock_exclusive(&file)?;
+        reject_unsupported_version(&file)?;
+
+        let wal_file = wal_path(path);
+        if wal_file.try_exists()? {
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+        }
+        // A file that cannot be opened anyway does not get a WAL.
+        let (header, _) = check_database_file(&file)?;
+        Wal::create(&wal_file, header.page_size, SyncMode::Full)?;
+        sync_parent_dir(path)?;
+        Ok(())
     }
 
     /// What recovery did when this pager was opened (all zero after `create`).
@@ -1536,6 +1550,50 @@ fn reject_unsupported_version(file: &File) -> Result<(), PagerError> {
     }
 }
 
+/// Reads the file header from the first 512 bytes of a file of `len` bytes,
+/// the smallest page size. The checksum of page 0 is not checked.
+fn read_header_prefix(file: &File, len: u64) -> Result<FileHeader, PagerError> {
+    if len < u64::from(PageSize::MIN) {
+        return Err(PagerError::FileTooSmall { len });
+    }
+    let mut prefix = [0u8; 512];
+    read_exact_at(file, &mut prefix, 0)?;
+    FileHeader::decode(&prefix).map_err(|source| PagerError::Corrupted {
+        page: PageId::new(0),
+        source,
+    })
+}
+
+/// Reads the whole page 0, described by `header`, and verifies its checksum.
+fn read_page_zero(file: &File, header: &FileHeader) -> Result<Box<[u8]>, PagerError> {
+    let mut page = vec![0u8; header.page_size.as_usize()].into_boxed_slice();
+    read_exact_at(file, &mut page, 0)?;
+    verify(PageId::new(0), &page)?;
+    Ok(page)
+}
+
+/// The checks of a database file whose WAL is replayed (or empty): the header
+/// decodes, the file is `page_count * page_size` long, and page 0 is whole.
+/// Returns the header and page 0. Reads only.
+fn check_database_file(file: &File) -> Result<(FileHeader, Box<[u8]>), PagerError> {
+    let file_len = file.metadata()?.len();
+    let header = read_header_prefix(file, file_len)?;
+
+    let page_count = u64::from(header.page_count);
+    let page_size = u64::from(header.page_size.get());
+    let expected_file_size = page_count.saturating_mul(page_size);
+
+    if file_len != expected_file_size {
+        return Err(PagerError::FileSizeMismatch {
+            expected: expected_file_size,
+            actual: file_len,
+        });
+    }
+
+    let page = read_page_zero(file, &header)?;
+    Ok((header, page))
+}
+
 /// Encodes `header` as page 0 in `scratch` (one page long), writes it at
 /// offset 0 of `file` and fsyncs. It bypasses the WAL, so it is only for the
 /// creation of a database (ADR 0023), when there is no commit that it could
@@ -1568,17 +1626,8 @@ fn open_or_create_wal(file: &File, path: &Path, sync: SyncMode) -> Result<Wal, P
 /// and does not require the WAL, so a new one may be created (ADR 0023).
 /// Reads only.
 fn check_unfinished_creation(file: &File, wal_file: &Path) -> Result<FileHeader, PagerError> {
-    let corrupted = |source| PagerError::Corrupted {
-        page: PageId::new(0),
-        source,
-    };
     let len = file.metadata()?.len();
-    if len < u64::from(PageSize::MIN) {
-        return Err(PagerError::FileTooSmall { len });
-    }
-    let mut prefix = [0u8; 512];
-    read_exact_at(file, &mut prefix, 0)?;
-    let header = FileHeader::decode(&prefix).map_err(corrupted)?;
+    let header = read_header_prefix(file, len)?;
     if header.wal_required {
         return Err(PagerError::MissingWal {
             wal: wal_file.to_path_buf(),
@@ -1593,9 +1642,7 @@ fn check_unfinished_creation(file: &File, wal_file: &Path) -> Result<FileHeader,
             actual: len,
         });
     }
-    let mut page = vec![0u8; header.page_size.as_usize()];
-    read_exact_at(file, &mut page, 0)?;
-    verify_checksum(&page).map_err(corrupted)?;
+    read_page_zero(file, &header)?;
     Ok(header)
 }
 

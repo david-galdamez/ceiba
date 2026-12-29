@@ -1,9 +1,23 @@
+use std::path::PathBuf;
+
+use clap::Parser;
+
 mod cmd;
 
+/// Command line of the test REPL.
+#[derive(Debug, Parser)]
+#[command(name = "ceiba-repl", version)]
+struct Args {
+    /// Database file; created when it does not exist.
+    #[arg(default_value = "repl.db")]
+    db: PathBuf,
+    /// Make a new empty WAL for a database that lost it, then start. Commits
+    /// that were only in the lost WAL are gone. Fails if the WAL exists.
+    #[arg(long)]
+    recreate_wal: bool,
+}
+
 fn main() -> anyhow::Result<()> {
-    let path = std::env::args_os().nth(1).map_or_else(
-        || std::path::PathBuf::from("repl.db"),
-        std::path::PathBuf::from,
-    );
-    Ok(cmd::run(&path)?)
+    let args = Args::parse();
+    Ok(cmd::run(&args.db, args.recreate_wal)?)
 }
