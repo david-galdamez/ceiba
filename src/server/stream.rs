@@ -169,12 +169,19 @@ impl Emitter {
     }
 
     /// Sends the end of the stream: the last batch and `Done`, or the batches
-    /// and an `Error`. Does nothing when the receiver is gone.
+    /// and an `Error`. A stream whose last batches cannot be sent (too old, or
+    /// a frame that cannot be built) ends with the `Error`. Does nothing when
+    /// the receiver is gone.
     fn finish(
         &mut self,
         result: Result<Ending, ExecError>,
         state: TxnState,
     ) -> Result<Outcome, ProtocolError> {
+        // Send the last batches before choosing the ending: this can expire
+        // the stream or set a fault, and then there must be no `Done`.
+        if matches!(result, Ok(Ending::Done)) && self.fault.is_none() {
+            self.flush(false);
+        }
         let result = self
             .fault
             .take()
@@ -188,7 +195,6 @@ impl Emitter {
         match result {
             Ok(Ending::Sent) => Ok(Outcome::Replied),
             Ok(Ending::Done) => {
-                self.flush(false);
                 let mut buf = self.buffer();
                 begin_frame(&mut buf);
                 let opcode =
@@ -482,12 +488,24 @@ mod tests {
         target: u32,
         end: Result<Ending, ExecError>,
     ) -> anyhow::Result<Vec<Seen>> {
+        run_emitter_until(n, target, None, end)
+    }
+
+    /// [`run_emitter`] with a `deadline` that is set after the pushes, so only
+    /// the batches that `finish` sends are checked against it.
+    fn run_emitter_until(
+        n: u8,
+        target: u32,
+        deadline: Option<Instant>,
+        end: Result<Ending, ExecError>,
+    ) -> anyhow::Result<Vec<Seen>> {
         let (tx, mut rx) = mpsc::channel(256);
         let (_spare_tx, spare_rx) = std::sync::mpsc::channel();
         let mut em = Emitter::new(tx, spare_rx, 9, target);
         for i in 0..n {
             ensure!(em.push(&doc(i)?).is_continue());
         }
+        em.expire_at(deadline);
         em.finish(end, TxnState::None)?;
         drop(em);
         let mut seen = Vec::new();
@@ -566,6 +584,38 @@ mod tests {
                 .all(|s| !matches!(s, Seen::Batch { more: false, .. }))
         );
         ensure!(seen.last() == Some(&Seen::Error(ErrorCode::MemoryLimit.to_u16())));
+        Ok(())
+    }
+
+    #[test]
+    fn an_expired_only_batch_ends_in_snapshot_too_old_not_done() -> anyhow::Result<()> {
+        let seen = run_emitter_until(1, 1024, Some(Instant::now()), Ok(Ending::Done))?;
+        let too_old = Seen::Error(ErrorCode::SnapshotTooOld.to_u16());
+        ensure!(seen == [too_old], "{seen:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_deadline_before_the_last_flush_ends_in_snapshot_too_old() -> anyhow::Result<()> {
+        // 4 batches (3, 3, 3, 1): the pushes send the first two.
+        let seen = run_emitter_until(10, 120, Some(Instant::now()), Ok(Ending::Done))?;
+        ensure!(batch_docs(&seen) == [3, 3], "{seen:?}");
+        ensure!(
+            seen.iter()
+                .all(|s| !matches!(s, Seen::Batch { more: false, .. }))
+        );
+        ensure!(seen.len() == 3, "no `Done`: {seen:?}");
+        ensure!(seen.last() == Some(&Seen::Error(ErrorCode::SnapshotTooOld.to_u16())));
+        Ok(())
+    }
+
+    #[test]
+    fn a_deadline_not_yet_passed_ends_in_done() -> anyhow::Result<()> {
+        let later = Instant::now().checked_add(Duration::from_secs(3600));
+        let seen = run_emitter_until(4, 120, later, Ok(Ending::Done))?;
+        ensure!(batch_docs(&seen) == [3, 1], "{seen:?}");
+        ensure!(matches!(seen.get(1), Some(Seen::Batch { more: false, .. })));
+        ensure!(seen.last() == Some(&Seen::Done(4)));
         Ok(())
     }
 
