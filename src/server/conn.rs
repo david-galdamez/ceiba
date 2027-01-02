@@ -336,8 +336,8 @@ impl Conn<'_> {
     /// dropped and the request is answered `SnapshotTooOld`, and the
     /// transaction is lost until `Abort`. Writes are refused, reads and
     /// streams use the held snapshot, and `Checkpoint` runs as from any
-    /// connection (it gets `CheckpointBusy`, because this snapshot pins the
-    /// WAL).
+    /// connection (it gets `CheckpointBusy` if there is a commit newer than
+    /// this snapshot).
     async fn read_txn_request(
         &mut self,
         header: &FrameHeader,

@@ -7,10 +7,14 @@
 //!
 //! Dropping a cursor before the end closes the connection: the rest of the
 //! stream is not read, so the client cannot go on using the same socket. The
-//! server notices at its next write, stops the scan and frees the database
-//! lock. Draining instead would block the caller for a whole result it does not
-//! want. To stop early without losing the connection, ask for fewer documents
-//! (`limit`).
+//! server notices at its next write and stops the scan. Draining instead would
+//! block the caller for a whole result it does not want. To stop early without
+//! losing the connection, ask for fewer documents (`limit`).
+//!
+//! The server holds the database lock for a stream only inside a write
+//! transaction; closing the connection aborts it and frees the lock. Any other
+//! stream reads from a snapshot and takes no lock. Closing the connection frees
+//! that snapshot (ADR 0017, ADR 0019).
 
 use std::net::Shutdown;
 
@@ -161,9 +165,9 @@ impl Drop for Cursor<'_> {
 }
 
 impl Client {
-    /// Runs a query and returns its documents as a [`Cursor`]. The server
-    /// holds the database lock until the stream ends or the cursor is dropped
-    /// (see the module docs of `cursor`).
+    /// Runs a query and returns its documents as a [`Cursor`]. Inside a write
+    /// transaction the stream runs under the database lock. Otherwise it reads
+    /// from a snapshot and takes no lock (see the module docs of `cursor`).
     ///
     /// # Errors
     /// Any error of [`Client::call`]; `Server` with `ModelNotFound`,

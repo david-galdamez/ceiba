@@ -60,8 +60,9 @@ impl Client {
     }
 
     /// Opens a transaction. The server holds the database lock for this
-    /// connection until [`Client::commit`] or [`Client::abort`], so no other
-    /// connection can run anything meanwhile (ADR 0015, ADR 0017).
+    /// connection until [`Client::commit`] or [`Client::abort`]. Other
+    /// connections can still read, on snapshots; their writes, DDL, `begin`
+    /// and `checkpoint` wait for the lock (ADR 0015, ADR 0017, ADR 0019).
     ///
     /// # Errors
     /// Any error of [`Client::call`]; `Server` with `TransactionInProgress`,
@@ -75,10 +76,11 @@ impl Client {
     /// database for this connection, so every read and stream until
     /// [`Client::commit`] or [`Client::abort`] sees the same commits, and no
     /// database lock is held (ADR 0019). A write or DDL statement gets
-    /// `ReadOnlyTransaction`, and a `Checkpoint` from any connection gets the
-    /// retryable `CheckpointBusy` while the snapshot lives. The server drops
-    /// the snapshot after the idle timeout (`TransactionTimedOut`) or the
-    /// maximum snapshot age (`SnapshotTooOld`); send [`Client::abort`] then.
+    /// `ReadOnlyTransaction`. Once there is a commit newer than the snapshot,
+    /// a `Checkpoint` from any connection gets the retryable `CheckpointBusy`
+    /// while the snapshot lives. The server drops the snapshot after the idle
+    /// timeout (`TransactionTimedOut`) or the maximum snapshot age
+    /// (`SnapshotTooOld`); send [`Client::abort`] then.
     ///
     /// # Errors
     /// Any error of [`Client::call`]; `Server` with `TransactionInProgress` or

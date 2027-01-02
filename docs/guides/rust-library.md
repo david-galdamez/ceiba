@@ -385,8 +385,8 @@ Things to know:
 - A `Server` error has a `retryable` flag. It is set for a lock timeout, an
   expired snapshot and a busy checkpoint. See
   [timeouts](operations.md#timeouts).
-- A socket, timeout or protocol error breaks the connection: connect again.
-  After a timeout you do not know if a write happened.
+- A socket or timeout error, or a bad reply, breaks the connection: connect
+  again. After a timeout you do not know if a write happened.
 
 ## Errors
 

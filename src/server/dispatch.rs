@@ -115,8 +115,9 @@ pub(super) enum ReadTxnRoute {
     Write,
     /// A read or a stream: served from the held snapshot.
     Snapshot,
-    /// `Checkpoint`: runs on the writer like from any connection. The held
-    /// snapshot pins the WAL, so it is answered `CheckpointBusy`.
+    /// `Checkpoint`: runs on the writer like from any connection. It is
+    /// answered `CheckpointBusy` if there is a commit newer than the held
+    /// snapshot.
     Writer,
     /// Anything else (`Ping`, `Hello`): handled as outside a transaction.
     Other,
