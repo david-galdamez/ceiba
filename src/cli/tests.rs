@@ -1,5 +1,7 @@
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
+use clap::CommandFactory;
 use clap::error::ErrorKind;
 
 use super::*;
@@ -504,4 +506,41 @@ fn command_word_needs_a_separator() -> TestResult {
         &parse_kind("insertx m {}"),
         &Some(ErrorKind::InvalidSubcommand),
     )
+}
+
+/// Every command has a `### ` heading under `## Commands` in the reference, and
+/// every such heading is a command.
+#[test]
+fn reference_lists_every_command() -> TestResult {
+    const REFERENCE: &str = include_str!("../../docs/guides/reference.md");
+    let headings = REFERENCE
+        .lines()
+        .skip_while(|line| line.trim_end() != "## Commands")
+        .skip(1)
+        .take_while(|line| !line.starts_with("## "))
+        .filter_map(|line| line.strip_prefix("### "));
+    let mut listed = BTreeSet::new();
+    for heading in headings {
+        let name = heading
+            .trim_end()
+            .strip_prefix('`')
+            .and_then(|rest| rest.strip_suffix('`'))
+            .ok_or_else(|| CliError::Input(format!("reference.md: bad heading {heading:?}")))?;
+        if !listed.insert(name) {
+            return Err(CliError::Input(format!(
+                "reference.md: {name} is listed twice"
+            )));
+        }
+    }
+    let cmd = Cmd::command();
+    let commands: BTreeSet<&str> = cmd.get_subcommands().map(clap::Command::get_name).collect();
+    let missing: Vec<_> = commands.difference(&listed).collect();
+    let unknown: Vec<_> = listed.difference(&commands).collect();
+    if missing.is_empty() && unknown.is_empty() {
+        Ok(())
+    } else {
+        Err(CliError::Input(format!(
+            "reference.md: missing commands {missing:?}, unknown commands {unknown:?}"
+        )))
+    }
 }

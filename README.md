@@ -48,6 +48,8 @@ Server
 
 The [data and queries guide](docs/guides/data-and-queries.md) explains document
 types, filters, projections, updates, validation, indexes and aggregation.
+Every command, option and limit is listed in the
+[reference](docs/guides/reference.md).
 
 ### Transactions
 
@@ -173,114 +175,34 @@ implementations (for example an LSM-Tree) can be tried later.
 Requirements: [rustup](https://rustup.rs). The `rust-toolchain.toml` file pins
 the Rust version. rustup installs it on first use.
 
-For a ten-minute tour with one model, read the
-[getting started guide](docs/guides/getting-started.md).
-
 ```bash
 cargo build
-cargo run --bin ceiba-repl -- [path] [--recreate-wal]   # starts the test REPL (default file: repl.db)
+cargo run --bin ceiba-repl -- [path] [--recreate-wal]    # the test REPL (default file: repl.db)
+cargo run --bin ceiba-server -- --db ./app.db            # the server
+cargo run --bin ceiba-client -- --connect 127.0.0.1:7878 # the client
 ```
 
-REPL commands. Data is stored in a database file (`repl.db` by default, or the
-path given as argument) plus its write-ahead log `<path>-wal`, and persists
-between runs. The file holds a catalog at page 1 that maps model names to
-their trees:
+The guides show the commands in use, and the reference lists every command,
+option and limit:
 
-```
-$ create-model <name> [<schema json>]
-$ drop-model <name>
-$ models
-$ insert <model> <json>
-$ replace <model> <id> <json>
-$ find <model> <id>
-$ delete <model> <id>
-$ update-many <model> <filter> <update>
-$ update-one <model> <filter> <update>
-$ delete-many <model> <filter>
-$ scan <model>
-$ query <model> [<filter>] [<projection>] [skip N] [limit N] [reverse]
-$ count <model> [<filter>]
-$ explain <model> <filter>
-$ aggregate <model> <pipeline> [explain]
-$ create-index <model> <name> <json-array-of-paths> [unique]
-$ drop-index <model> <name>
-$ indexes <model>
-$ begin
-$ commit
-$ abort
-$ verify
-$ checkpoint
-$ stats
-$ exit
-```
+- [Getting started](docs/guides/getting-started.md): a ten-minute tour with one
+  model.
+- [Data and queries](docs/guides/data-and-queries.md): document types, filters,
+  updates, validation, indexes and aggregation.
+- [Reference](docs/guides/reference.md): every command, option and limit.
 
-`create-model` makes an empty model, with an optional schema (see the
-[validation section](docs/guides/data-and-queries.md#validation)).
-`drop-model` removes a model and all its documents.
-`models` prints each model name, followed by its schema when it has one.
+### Files and recovery
 
-`insert <model> <json>` stores a JSON object as a new document under a generated
-UUID v7 `_id` and prints that `_id`. `replace <model> <id> <json>` replaces the
-document with that `_id` and prints `OK`. `find <model> <id>` prints the
-document as JSON, or `(nil)`. `delete <model> <id>` prints `(deleted)` or
-`(not found)`. `scan <model>`
-prints every document in `_id` order as `<uuid> : <json>`, with `_id` in its
-`{"$uuid"}` form inside the JSON.
-
-`query <model> [<filter>] [<projection>] [skip N] [limit N] [reverse]` prints
-each matching document as `<uuid> : <json>`, in `_id` order, or in index order
-when the planner uses an index (`reverse` gives descending order of either).
-`count <model> [<filter>]` prints the number of matches, and `count` with no
-filter counts every document. `explain <model> <filter>` prints
-the plan that `query` and `count` would use, with the real indexes of the model:
-`IdLookup <uuid>`, `IdRange lower ... , upper ...`,
-`IndexScan <name> lower ..., upper ...`, or `CollectionScan`. `insert` and `replace` accept extended JSON (`$uuid`,
-`$date`, `$binary`, `$float`) as well as plain JSON.
-
-```
-$ query users {"age":{"$gt":18}} {"name":1} limit 10
-<uuid> : {"_id":{"$uuid":"<uuid>"},"name":"Ada"}
-$ count users {"status":"active"}
-2
-$ explain users {"_id":{"$uuid":"<uuid>"}}
-IdLookup <uuid>
-```
-
-When the JSON starts with `{`, the rest of the line is taken as raw JSON, so
-`insert users {"a": 1}` needs no quoting; `insert users '{...}'` also works.
-
-### Aggregation
-
-`aggregate <model> <pipeline> [explain]` runs a pipeline and prints one JSON
-line per output document. The
-[data and queries guide](docs/guides/data-and-queries.md#aggregation) explains
-the stages and accumulators.
-
-`create-index users by_age '["age"]'` builds an index over the given paths
-(a JSON array of strings, quoted so the shell-style split keeps it whole); add
-the word `unique` to reject duplicate values. It prints `OK`, or the error (for
-example a duplicate found while building a unique index). `drop-index <model>
-<name>` removes it, and `indexes <model>` prints one line per index:
-`<name> <fields as JSON array> unique|non-unique`.
-
-`verify` checks the tree invariants of the catalog and of every model, and that
-each page of the file is in a tree or on the free list. It prints `OK height=.. entries=.. node_pages=.. overflow_pages=..`.
-A `repl.db` written before Phase 6 has no catalog and is refused with
-`NoCatalog`.
-
-`update-many <model> <filter> <update>` and `update-one <model> <filter> <update>`
-apply an update (see the
-[updates section](docs/guides/data-and-queries.md#updates)) and print
-`matched=N modified=M`.
-`delete-many <model> <filter>` prints `deleted=N`. The filter is required, so
-type `{}` to delete every document.
+Data is stored in a database file (`repl.db` by default, or the path given as
+argument) plus its write-ahead log `<path>-wal`, and persists between runs.
 
 Outside a transaction, each change (`create-model`, `drop-model`,
 `create-index`, `drop-index`, `insert`, `replace`, `delete`, `update-many`,
 `update-one` and `delete-many`) is one atomic operation: when the REPL shows its
-result, the change is durable in the WAL. `checkpoint` writes the logged operations into the database file and
-empties the WAL; it prints `OK wal_bytes=X->Y`. A clean `exit` checkpoints too.
-If the REPL is killed, the next start replays the WAL and prints
+result, the change is durable in the WAL. `checkpoint` writes the logged
+operations into the database file and empties the WAL; it prints
+`OK wal_bytes=X->Y`. A clean `exit` checkpoints too. If the REPL is killed, the
+next start replays the WAL and prints
 `recovered N operations (M pages) from <path>-wal`. Keep the `-wal` file next to
 its database: deleting it loses the operations not yet checkpointed. A database
 without its `-wal` is refused, so copy both files together. The REPL also
@@ -293,12 +215,6 @@ after it. It can also refuse: if the WAL was lost in the middle of a checkpoint
 and page 0 is damaged or does not match the file length, the database cannot be
 opened with Ceiba's tools. If `--recreate-wal` itself is interrupted, it can
 leave an incomplete `-wal`. Delete that file before you try again.
-
-`stats` prints the buffer pool counters since the REPL opened the file:
-`OK hits=N misses=N evictions=N write_backs=N`.
-
-The REPL is a test tool: it opens the database file directly, without a server.
-To use the database over the network, see [Server and client](#server-and-client).
 
 ### Inspect a database file
 
@@ -321,21 +237,17 @@ file, its records, and what `checkpoint` and a `kill -9` do to it.
 
 `ceiba-server` serves one database file over TCP. `ceiba-client` is an
 interactive client that takes the same commands as the REPL and prints nearly
-the same output. The few differences are listed in
-`src/bin/ceiba-client.rs`.
+the same output. The few differences are listed in the
+[reference](docs/guides/reference.md#ceiba-client).
 
 ```bash
 cargo run --bin ceiba-server -- --db ./app.db --listen 127.0.0.1:7878
 cargo run --bin ceiba-client -- --connect 127.0.0.1:7878
 ```
 
-`ceiba-server` creates the file when it does not exist. Its options are `--db`
-(default `ceiba.db`), `--listen` (default `127.0.0.1:7878`),
-`--max-connections` (default 128) and `--recreate-wal`. `--recreate-wal` works
-as in the REPL: see `--recreate-wal` under
-[Getting started](#getting-started). `ceiba-client --connect` defaults to
-`127.0.0.1:7878`. The REPL is still there, as a test tool:
-`cargo run --bin ceiba-repl -- [path] [--recreate-wal]`.
+The options of both programs are in the
+[reference](docs/guides/reference.md#ceiba-server). `--recreate-wal` works as in
+the REPL: see [Files and recovery](#files-and-recovery).
 
 **Security.** There is no authentication and no TLS. Anyone who can reach the
 port can read, write and drop data. The server listens on `127.0.0.1` by

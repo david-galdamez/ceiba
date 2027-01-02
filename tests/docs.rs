@@ -2,10 +2,14 @@
 //!
 //! 1. every relative link and `#anchor` points to something that exists;
 //! 2. every `ceiba` block is a real `ceiba-repl` session;
-//! 3. the error codes and opcodes of the wire guide match the code.
+//! 3. the error codes and opcodes of the wire guide match the code;
+//! 4. the option tables of the reference list the long flags of each binary;
+//! 5. the limits table of the reference matches the public constants.
 //!
-//! A `ceiba` block holds commands (lines that start with `$ `), each followed
-//! by its exact output. The blocks of one file share one process and one
+//! The commands of the reference are checked in `src/cli/tests.rs`.
+//!
+//! A `ceiba` block holds at least one command (a line that starts with `$ `),
+//! each followed by its exact output. The blocks of one file share one process and one
 //! database. Every id in the output is written `<uuid>`, and `<uuid>` in a
 //! command is the last id printed. Only stdout is shown: a command that writes
 //! to stderr (a syntax error of `clap`) fails the test.
@@ -19,7 +23,16 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
+use ceiba::catalog::MAX_NAME_LEN;
+use ceiba::document::{MAX_DEPTH, MAX_DOCUMENT_SIZE};
+use ceiba::index::spec::{MAX_INDEX_FIELDS, MAX_INDEXES};
 use ceiba::protocol::ErrorCode;
+use ceiba::query::{
+    MAX_FILTER_CLAUSES, MAX_GROUP_FIELDS, MAX_IN_LEN, MAX_PATH_SEGMENTS, MAX_PIPELINE_STAGES,
+    MAX_PROJECTION_PATHS, MAX_SORT_KEYS, MAX_STAGE_BYTES, MAX_UPDATE_PATHS,
+};
+use ceiba::storage::btree::node::max_key_len;
+use ceiba::storage::pager::types::PageSize;
 
 #[path = "support/repl_session.rs"]
 mod repl_session;
@@ -28,6 +41,7 @@ use repl_session::{Session, last_uuid, scan_uuids};
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 const WIRE_GUIDE: &str = "docs/guides/wire-protocol.md";
+const REFERENCE: &str = "docs/guides/reference.md";
 
 // ---------------------------------------------------------------------------
 // Markdown
@@ -401,6 +415,11 @@ fn steps(name: &str, text: &str) -> anyhow::Result<Vec<Step>> {
             step.expected.push_str(content);
             step.expected.push('\n');
         }
+        ensure!(
+            steps.len() > first,
+            "{name}:{}: `ceiba` block has no command",
+            block.line
+        );
     }
     Ok(steps)
 }
@@ -579,6 +598,10 @@ fn transcript_runner_rejects_malformed_blocks() -> anyhow::Result<()> {
         &["bad.md:5: output before any `$ ` command"],
     )?;
     fails_with(
+        "```ceiba\n$ models\n```\n\n```ceiba\n```\n",
+        &["bad.md:5: `ceiba` block has no command"],
+    )?;
+    fails_with(
         "```ceiba\n$ find m <uuid>\n```\n",
         &["no id was printed yet"],
     )
@@ -619,6 +642,7 @@ fn table_rows<'a>(text: &'a str, section: &str, first_column: &str) -> Vec<Vec<&
 
 /// Reports every key that only one side has, or that the sides disagree on.
 fn compare<K: Ord + std::fmt::Display, V: PartialEq + std::fmt::Debug>(
+    file: &str,
     what: &str,
     guide: &BTreeMap<K, V>,
     code: &BTreeMap<K, V>,
@@ -645,7 +669,7 @@ fn compare<K: Ord + std::fmt::Display, V: PartialEq + std::fmt::Debug>(
             )?;
         }
     }
-    ensure!(report.is_empty(), "\n{WIRE_GUIDE}:\n{report}");
+    ensure!(report.is_empty(), "\n{file}:\n{report}");
     Ok(())
 }
 
@@ -678,7 +702,7 @@ fn wire_guide_error_codes_match() -> anyhow::Result<()> {
         .iter()
         .map(|c| (c.to_u16(), (format!("{c:?}"), c.retryable())))
         .collect();
-    compare("error (name, retryable)", &guide, &code)
+    compare(WIRE_GUIDE, "error (name, retryable)", &guide, &code)
 }
 
 /// `FIND_BY_ID` is `FindById` in the guide.
@@ -768,7 +792,139 @@ fn wire_guide_opcodes_match() -> anyhow::Result<()> {
                 "{section}: opcode {opcode} is listed twice"
             );
         }
-        compare(&format!("{section} opcode"), &guide, &code)?;
+        compare(WIRE_GUIDE, &format!("{section} opcode"), &guide, &code)?;
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The reference
+// ---------------------------------------------------------------------------
+
+fn reference() -> anyhow::Result<String> {
+    Ok(fs::read_to_string(Path::new(ROOT).join(REFERENCE))?)
+}
+
+/// The value of every flag: `compare` checks the names only.
+const FLAG: &str = "a flag";
+
+/// The long flags that `--help` lists for a binary. Only the option lines are
+/// read: a description may name a flag too.
+fn help_flags(binary: &str) -> anyhow::Result<BTreeMap<String, &'static str>> {
+    let output = Command::new(binary).arg("--help").output()?;
+    ensure!(output.status.success(), "{binary} --help failed");
+    let help = String::from_utf8(output.stdout)?;
+    let flags: BTreeMap<String, &str> = help
+        .lines()
+        .filter_map(|line| {
+            // `clap` writes `  -h, --help` or `      --db <DB>`.
+            line.strip_prefix("      --").or_else(|| {
+                line.strip_prefix("  -")
+                    .and_then(|short| short.split_once(", --"))
+                    .map(|(_, long)| long)
+            })
+        })
+        .filter_map(|rest| rest.split_whitespace().next())
+        .map(|name| (format!("--{name}"), FLAG))
+        .collect();
+    ensure!(!flags.is_empty(), "no flags in:\n{help}");
+    Ok(flags)
+}
+
+#[test]
+fn reference_options_match_the_help() -> anyhow::Result<()> {
+    let text = reference()?;
+    let binaries = [
+        ("ceiba-server", env!("CARGO_BIN_EXE_ceiba-server")),
+        ("ceiba-client", env!("CARGO_BIN_EXE_ceiba-client")),
+        ("ceiba-repl", env!("CARGO_BIN_EXE_ceiba-repl")),
+    ];
+    for (section, binary) in binaries {
+        let mut listed = BTreeMap::new();
+        for row in table_rows(&text, section, "Option") {
+            let cell = row.first().copied().unwrap_or_default();
+            // A positional argument has no `--`.
+            let Some(flag) = cell
+                .split(['`', ' ', ','])
+                .find(|word| word.starts_with("--"))
+            else {
+                continue;
+            };
+            ensure!(
+                listed.insert(flag.to_owned(), FLAG).is_none(),
+                "{section}: {flag} is listed twice"
+            );
+        }
+        compare(
+            REFERENCE,
+            &format!("{section} option"),
+            &listed,
+            &help_flags(binary)?,
+        )?;
+    }
+    Ok(())
+}
+
+/// `10000` is `10,000` in the reference.
+fn thousands(number: usize) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && digits.len().saturating_sub(index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// A size in MiB if it is a whole number of them, else in bytes.
+fn size(bytes: usize) -> String {
+    const MIB: usize = 1024 * 1024;
+    if bytes.is_multiple_of(MIB) {
+        format!("{} MiB", thousands(bytes / MIB))
+    } else {
+        format!("{} bytes", thousands(bytes))
+    }
+}
+
+#[test]
+fn reference_limits_match() -> anyhow::Result<()> {
+    // The constants of these limits are private.
+    const NOT_CHECKED: [&str; 2] = ["Buffer pool", "Automatic checkpoint"];
+    let text = reference()?;
+    let mut listed = BTreeMap::new();
+    for row in table_rows(&text, "Limits", "Limit") {
+        let [limit, value, ..] = row.as_slice() else {
+            bail!("short limit row: {row:?}");
+        };
+        if NOT_CHECKED.contains(limit) {
+            continue;
+        }
+        ensure!(
+            listed.insert(*limit, (*value).to_owned()).is_none(),
+            "limit {limit} is listed twice"
+        );
+    }
+    let code = BTreeMap::from([
+        ("Document size", size(MAX_DOCUMENT_SIZE)),
+        ("Nesting depth", thousands(MAX_DEPTH)),
+        ("Model name", format!("{} bytes", thousands(MAX_NAME_LEN))),
+        ("Indexes per model", thousands(MAX_INDEXES)),
+        ("Fields per index", thousands(MAX_INDEX_FIELDS)),
+        (
+            "Index key",
+            format!("{} bytes", thousands(max_key_len(PageSize::default()))),
+        ),
+        ("Path segments", thousands(MAX_PATH_SEGMENTS)),
+        ("Filter clauses", thousands(MAX_FILTER_CLAUSES)),
+        ("Values in `$in` or `$nin`", thousands(MAX_IN_LEN)),
+        ("Projection paths", thousands(MAX_PROJECTION_PATHS)),
+        ("Update paths", thousands(MAX_UPDATE_PATHS)),
+        ("Pipeline stages", thousands(MAX_PIPELINE_STAGES)),
+        ("Sort keys", thousands(MAX_SORT_KEYS)),
+        ("Outputs in `$group`", thousands(MAX_GROUP_FIELDS)),
+        ("Memory per `$sort` or `$group`", size(MAX_STAGE_BYTES)),
+    ]);
+    compare(REFERENCE, "limit", &listed, &code)
 }

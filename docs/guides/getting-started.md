@@ -201,6 +201,7 @@ that drops the changes that were only in the lost file.
 
 - The [data and queries guide](data-and-queries.md): document types, queries,
   updates, validation, indexes and aggregation.
+- The [reference](reference.md): every command, option and limit.
 - The README: [server and client](../../README.md#server-and-client).
 - The [wire protocol guide](wire-protocol.md), for a client in another language.
 - The [pager file guide](inspect-pager-file.md), for the bytes of the files.
