@@ -1,6 +1,6 @@
 # Phase 14: documentation
 
-Status: in progress. Steps 0 to 4 are done. Steps 5 to 14 are pending.
+Status: in progress. Steps 0 to 5 are done. Steps 6 to 14 are pending.
 Steps 0 to 8 go in the first pull request to `develop`. Steps 9 to 14 go in the
 second.
 
@@ -200,7 +200,7 @@ It is not committed.
 | 2 | Fix finding 10 and the 24 rustdoc problems. Add `cargo doc` to CI. | `cargo doc` with warnings denied is clean. The CI time is noted. | Sonnet | Done |
 | 3 | `tests/docs.rs`: the link test and the transcript runner. Error code and opcode checks. | Break one link and one transcript output by hand. Both must fail. | Sonnet | Done |
 | 4 | `docs/guides/getting-started.md` | Transcript test | Haiku | Done |
-| 5 | `docs/guides/data-and-queries.md`. Remove the moved README text. | Transcript test | Haiku | Pending |
+| 5 | `docs/guides/data-and-queries.md`. Remove the moved README text. | Transcript test | Haiku | Done |
 | 6 | `docs/guides/reference.md` and its tests. Remove the moved README text. | Reference test | Sonnet (tests); Haiku (text) | Pending |
 | 7 | `docs/guides/operations.md`. Remove the moved README text. | The owner follows the `--recreate-wal` section | Haiku; Sonnet checks | Pending |
 | 8 | `docs/guides/rust-library.md` as doctests | `cargo test --doc` | Sonnet | Pending |

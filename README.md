@@ -46,108 +46,8 @@ Server
       └── Vector table    (future: vectors + approximate nearest-neighbor index)
 ```
 
-### Document types
-
-| Type       | Description                          | JSON output                          |
-|------------|--------------------------------------|--------------------------------------|
-| `null`     | Absence of value                     | `null`                               |
-| `bool`     | `true` / `false`                     | `true` / `false`                     |
-| `int64`    | 64-bit signed integer                | number                               |
-| `float64`  | 64-bit IEEE 754 floating point       | number; non-finite as `{"$float":"NaN"}`, `"Infinity"` or `"-Infinity"` |
-| `string`   | UTF-8 text                           | string                               |
-| `binary`   | Raw bytes                            | `{"$binary":"<hex>"}`                |
-| `array`    | Ordered list of values               | array                                |
-| `object`   | Nested document                      | object                               |
-| `uuid`     | 128-bit identifier (used for `_id`)  | `{"$uuid":"..."}`                    |
-| `datetime` | `i64` ms since the Unix epoch        | `{"$date":ms}`                       |
-
-JSON input numbers become `int64` when they fit, else `float64`. The extended
-forms (`$uuid`, `$binary`, `$date`, `$float`) are written on output. Queries and
-the REPL `insert` and `replace` also read them. To insert a line of `scan`
-output again, copy only the document after ` : ` and remove its `_id` first:
-`insert` and `replace` set `_id` themselves, so an `_id` in the input gives
-`Duplicate key`. Catalog schemas are read as plain JSON.
-
-### Queries
-
-Queries use JSON filters, similar to MongoDB. This makes client libraries easy
-to write:
-
-```json
-{ "age": { "$gt": 18 }, "status": "active" }
-```
-
-- **Operators:** `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`,
-  `$exists`, `$type` (the ten type names), `$not`, `$and`, `$or`, `$nor`.
-  A plain value is equality, and clauses are ANDed.
-- **Paths:** dotted paths such as `"address.city"` or `"items.0.sku"`.
-- **Arrays:** a path reaches the elements of an array one level down, so
-  `{"tags": "x"}` matches `["x", "y"]`. Nested arrays are not entered.
-- **Projections** choose the fields to return. Use inclusion (`{"name": 1}`)
-  or exclusion (`{"secret": 0}`), not both. `_id` is returned unless it is
-  excluded with `"_id": 0`.
-- **Extended JSON** (`$uuid`, `$date`, `$binary`, `$float`) is accepted in
-  filters and projections, so a value copied from `scan` output works as is.
-
-```json
-{ "_id": { "$uuid": "0190c0de-0000-7000-8000-000000000000" } }
-{ "created": { "$gte": { "$date": 1700000000000 } } }
-{ "$or": [ { "status": "new" }, { "tags": { "$in": ["urgent", "vip"] } } ] }
-{ "address.city": { "$ne": null } }
-```
-
-Aggregations are available through `aggregate` (see
-[Aggregation](#aggregation)). `$regex` and `$elemMatch` are not supported, and
-no roadmap phase plans them.
-
-### Updates
-
-An update changes documents without a full `replace`. It is JSON with one or
-more of these operators, each taking dotted paths:
-
-- `$set`: sets a field, creating missing parent objects.
-- `$unset`: removes a field.
-- `$inc`: adds a number to an `int64` or `float64` field. A missing field starts
-  at the increment.
-
-```json
-{ "$set": { "address.city": "Lima", "status": "active" }, "$unset": { "temp": 1 }, "$inc": { "visits": 1 } }
-```
-
-`_id` cannot be changed, and paths go through objects only, not arrays. Any
-other operator is rejected. A changed document is rebuilt and checked against
-the model's schema before it is written. `update_many` and `delete_many` are one
-atomic operation: every match changes, or none does, and one WAL record covers
-the whole write (ADR 0013).
-
-### Validation
-
-A model can have a validation schema, given when it is created. Insert and
-replace reject a document that does not match it. The schema is a small subset
-of JSON Schema (ADR 0011):
-
-- `type`: one type name, or a list (`["string", "null"]`). The names are the
-  ten types in the table above: `null`, `bool`, `int64`, `float64`, `string`,
-  `binary`, `array`, `object`, `uuid`, `datetime`.
-- `required`: field names that must exist. A field set to `null` is present.
-- `properties`: a schema for each named field. Nest them for nested fields.
-- `additionalProperties`: `false` rejects fields that are not in `properties`.
-- `items`: a schema for every element of an array.
-
-The root type must be `object`. `_id` is always allowed and cannot appear in
-`properties` or `required`. Unknown keywords and type names are rejected when
-the model is created. The schema is fixed after creation, and existing
-documents are not checked again. Ranges, enums, patterns and lengths are not
-supported yet.
-
-```
-$ create-model users {"type":"object","required":["name"],"properties":{"name":{"type":"string"},"age":{"type":["int64","null"]}},"additionalProperties":false}
-OK
-$ insert users {"name":"Ada","age":36}
-<uuid>
-$ insert users {"name":"Bob","age":"old"}
-Catalog error: Document does not match the schema at 'age': type does not match
-```
+The [data and queries guide](docs/guides/data-and-queries.md) explains document
+types, filters, projections, updates, validation, indexes and aggregation.
 
 ### Transactions
 
@@ -314,8 +214,9 @@ $ stats
 $ exit
 ```
 
-`create-model` makes an empty model, with an optional schema (see
-[Validation](#validation)). `drop-model` removes a model and all its documents.
+`create-model` makes an empty model, with an optional schema (see the
+[validation section](docs/guides/data-and-queries.md#validation)).
+`drop-model` removes a model and all its documents.
 `models` prints each model name, followed by its schema when it has one.
 
 `insert <model> <json>` stores a JSON object as a new document under a generated
@@ -350,21 +251,10 @@ When the JSON starts with `{`, the rest of the line is taken as raw JSON, so
 
 ### Aggregation
 
-`aggregate <model> <pipeline> [explain]` runs a pipeline (a JSON array of
-stages, extended JSON input) and prints one JSON line per output document.
-Stages: `$match`, `$project`, `$skip`, `$limit`, `$sort`, `$count` and `$group`
-(accumulators `$sum`, `$avg`, `$min`, `$max`, `$count`). `$sort` takes one key
-as an object and several keys as an array of objects. A `$match` at stage 0 uses
-indexes like `query`, and a `$sort` over an indexed field (or `_id`) is served
-by the index when all keys share one direction. `$sort` and `$group` hold their
-input in memory, up to 100 MiB each. `explain` prints the plan of the head
-stage. Differences from MongoDB: group output is ordered by `_id`, field
-references do not fan out over arrays, and `$unwind` is not supported.
-
-```
-$ aggregate users [{"$match":{"age":{"$gt":18}}},{"$group":{"_id":"$city","n":{"$count":{}}}}]
-{"_id":"Lima","n":3}
-```
+`aggregate <model> <pipeline> [explain]` runs a pipeline and prints one JSON
+line per output document. The
+[data and queries guide](docs/guides/data-and-queries.md#aggregation) explains
+the stages and accumulators.
 
 `create-index users by_age '["age"]'` builds an index over the given paths
 (a JSON array of strings, quoted so the shell-style split keeps it whole); add
@@ -379,7 +269,9 @@ A `repl.db` written before Phase 6 has no catalog and is refused with
 `NoCatalog`.
 
 `update-many <model> <filter> <update>` and `update-one <model> <filter> <update>`
-apply an update (see [Updates](#updates)) and print `matched=N modified=M`.
+apply an update (see the
+[updates section](docs/guides/data-and-queries.md#updates)) and print
+`matched=N modified=M`.
 `delete-many <model> <filter>` prints `deleted=N`. The filter is required, so
 type `{}` to delete every document.
 
