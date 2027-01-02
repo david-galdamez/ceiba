@@ -73,6 +73,8 @@ Rules:
 - For core components (section 3), step 6 includes the owner's code review.
   Present a short review guide with the diff: what changed, why, and what to
   check.
+- For the chapters in `docs/internals/`, Sonnet writes and Opus checks each
+  claim against the code, instead of Haiku.
 
 ## 5. Rust rules
 

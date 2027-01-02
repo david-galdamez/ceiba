@@ -262,7 +262,7 @@ implementations (for example an LSM-Tree) can be tried later.
 | 11    | [Async TCP server (tokio), binary wire protocol, separate client binary](docs/roadmap/phase-11-server.md) | Done |
 | 12    | [MVCC readers: snapshot reads that do not block the single writer](docs/roadmap/phase-12-mvcc-readers.md) | Done        |
 | 13    | [macOS and Windows support, with the three platforms in CI](docs/roadmap/phase-13-cross-platform.md) | Done        |
-| 14    | Extensive documentation: how Ceiba works and how to use it                | Future      |
+| 14    | [Extensive documentation: how Ceiba works and how to use it](docs/roadmap/phase-14-documentation.md) | In progress |
 | 15    | Security (authentication, TLS) and backups                                | Future      |
 | 16    | Vector tables with an approximate nearest-neighbor index (e.g. HNSW)      | Future      |
 
