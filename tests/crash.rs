@@ -35,6 +35,12 @@
 //! | S11   | crash in `create`: page 0 without `WAL_REQUIRED`, no WAL  | empty database, flag set       |
 //! | S12   | crash in `create`: page 0 without the flag, empty WAL     | empty database, flag set       |
 //! | S13   | `create` finished: page 0 with the flag, empty WAL        | empty database, unchanged      |
+//! | S14   | WAL lost after `create`: `Dk` or a partial backfill alone | refused, see below             |
+//!
+//! S14 (ADR 0023): `open` fails, and creates and changes nothing. After
+//! `recreate_wal`, `Dk` opens as state `k`. A partial backfill (the database of
+//! S3 or S4) can hold a mix of old and new pages, so `recreate_wal` may refuse
+//! it, and its contents are not checked when it does not.
 //!
 //! Also: a corrupt record drops itself and every later one, a database written
 //! after recovering a torn tail survives a second crash, and a page torn
@@ -51,6 +57,8 @@ mod db;
 mod image;
 #[path = "support/lookup.rs"]
 mod lookup;
+#[path = "support/lost_wal.rs"]
+mod lost_wal;
 #[path = "support/pages.rs"]
 mod pages;
 #[path = "support/shape.rs"]
@@ -77,6 +85,7 @@ use ceiba::storage::wal::recovery::RecoveryReport;
 use db::{PAGE_SIZE, new_pager, page_size, temp_db};
 use image::image;
 use lookup::{ensure_missing, ensure_value, get};
+use lost_wal::ensure_refused_alone;
 use pages::{overlay, page_at, torn};
 use shape::{height, numbered_entries};
 
@@ -357,8 +366,13 @@ impl Fixture {
         let path = dir.join("r.db");
         fs::write(&path, db_bytes)?;
         fs::write(wal_path(&path), wal_bytes)?;
+        self.check_open(&path, state, report)
+    }
+
+    /// `check` for the files already at `path`.
+    fn check_open(&self, path: &Path, state: usize, report: RecoveryReport) -> Result<()> {
         {
-            let pager = Pager::open(&path).context("open failed")?;
+            let pager = Pager::open(path).context("open failed")?;
             ensure!(
                 pager.recovery_report() == report,
                 "report {:?}, expected {report:?}",
@@ -369,12 +383,12 @@ impl Fixture {
             ensure!(pager.free_page_count() == expect.free_pages, "free count");
             self.check_contents(&pager, state, &[])?;
             ensure!(
-                fs::metadata(wal_path(&path))?.len() == u64::try_from(WAL_HEADER)?,
+                fs::metadata(wal_path(path))?.len() == u64::try_from(WAL_HEADER)?,
                 "the WAL was not reset"
             );
         }
         ensure!(
-            fs::read(&path)? == self.db(state)?,
+            fs::read(path)? == self.db(state)?,
             "database bytes differ from state {state}"
         );
         Ok(())
@@ -978,4 +992,82 @@ fn the_wal_required_flag_survives_changes_checkpoints_and_recovery() -> Result<(
     ensure_flag_on_disk(&path).context("after recovery")?;
     drop(Pager::open(&path)?);
     ensure_flag_on_disk(&path).context("after reopening")
+}
+
+#[test]
+fn a_lost_wal_is_refused_until_it_is_recreated() -> Result<()> {
+    let fx = Fixture::build()?;
+    for k in 0..=fx.n() {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("r.db");
+        ensure_refused_alone(&path, fx.db(k)?).with_context(|| format!("state {k}"))?;
+
+        Pager::recreate_wal(&path).with_context(|| format!("state {k}: recreate"))?;
+        ensure!(fs::read(&path)? == fx.db(k)?, "state {k}: recreate wrote");
+        fx.check_open(&path, k, RecoveryReport::default())
+            .with_context(|| format!("state {k}"))?;
+    }
+    Ok(())
+}
+
+/// The databases a checkpoint or a recovery can leave while it copies record
+/// `k`: every subset of its images, and each of its pages torn.
+fn partial_backfills(fx: &Fixture, k: usize) -> Result<Vec<Vec<u8>>> {
+    let count = fx.images_of(k)?.len();
+    ensure!(count <= 10, "record {k} has {count} images");
+    let masks = 1u32.checked_shl(u32::try_from(count)?).context("shift")?;
+    let mut out = (0..masks)
+        .map(|mask| partial_apply(fx, k, mask))
+        .collect::<Result<Vec<_>>>()?;
+    let before = fx.db(k.checked_sub(1).context("k")?)?;
+    for (id, new) in fx.images_of(k)? {
+        let old = page_at(before, *id)?;
+        for (new_first, point) in tear_cases() {
+            if let Some(tear) = torn(&old, new, new_first, point)? {
+                let mut db = before.to_vec();
+                overlay(&mut db, *id, &tear)?;
+                out.push(db);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn a_lost_wal_during_a_backfill_is_refused() -> Result<()> {
+    let fx = Fixture::build()?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("r.db");
+    let (mut recreated, mut refused) = (0usize, 0usize);
+    for k in 1..=fx.n() {
+        for (case, db) in partial_backfills(&fx, k)?.iter().enumerate() {
+            ensure_refused_alone(&path, db).with_context(|| format!("record {k}, case {case}"))?;
+
+            // The contents of a recreated database are not defined here: it
+            // can mix old and new pages (ADR 0023, "Consequences").
+            match Pager::recreate_wal(&path) {
+                Ok(()) => {
+                    fs::remove_file(wal_path(&path))?;
+                    recreated = recreated.saturating_add(1);
+                }
+                Err(
+                    PagerError::FileSizeMismatch { .. }
+                    | PagerError::Corrupted {
+                        page: PageId::HEADER,
+                        ..
+                    },
+                ) => {
+                    ensure!(!wal_path(&path).exists(), "record {k}, case {case}: WAL");
+                    refused = refused.saturating_add(1);
+                }
+                Err(e) => bail!("record {k}, case {case}: {e:?}"),
+            }
+            ensure!(fs::read(&path)? == *db, "record {k}, case {case}: changed");
+        }
+    }
+    ensure!(
+        recreated > 0 && refused > 0,
+        "{recreated} recreated, {refused} refused"
+    );
+    Ok(())
 }
