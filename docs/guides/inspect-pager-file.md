@@ -191,11 +191,13 @@ Every database has a second file, `<db>-wal`, the write-ahead log
 the database (an `allocate_page`, a `write_page`, a B+Tree `put`...) is first
 appended to the WAL as **one record holding full images of every page it
 changed**. Only after the record is durable are the pages installed in the
-buffer pool as dirty frames ([ADR 0007](../decisions/0007-buffer-pool.md)). The
-database file gets them later, on eviction, at a checkpoint or at a clean exit,
-so until then it does not show the committed change (with the pool capacity set
-to 0 it does); the WAL holds it meanwhile. After a crash, recovery replays the
-valid records ("redo only").
+buffer pool as clean frames ([ADR 0007](../decisions/0007-buffer-pool.md),
+amendment 2). The database file is not written on commit, and not when a frame
+is evicted. It gets the newest image of each page at a checkpoint: an explicit
+`checkpoint`, the automatic one that runs after a commit once the WAL passes
+4 MiB, or a clean exit. Until then the WAL holds the committed change and the
+file does not show it. After a crash, recovery replays the valid records
+("redo only").
 
 ### The demo's WAL: a bare header
 
@@ -344,8 +346,9 @@ xxd -s 0x1000 -l 16 target/wal-demo.db      # page 1: LSN still 32
 00001000: cde9 c9a1 0400 0000 2000 0000 0000 0000  ........ .......
 ```
 
-Both operations are only in the WAL and in the buffer pool as dirty frames. If
-the machine lost power now, recovery would replay the two records from the WAL.
+Both operations are only in the WAL. The buffer pool holds their pages as clean
+frames, and the database file is not written. If the machine lost power now,
+recovery would replay the two records from the WAL.
 
 To capture this yourself, the REPL must stay alive while you run `xxd` in the
 second terminal, as above; `exit` checkpoints and empties the WAL.
@@ -357,9 +360,13 @@ $ checkpoint
 OK wal_bytes=16480->32
 ```
 
-`checkpoint` writes the dirty pages of the buffer pool to the database file,
-fsyncs it, then writes a new WAL header and truncates the file to 32 bytes. The
-records are gone, but nothing is lost: the pages are in the database file.
+`checkpoint` copies the newest WAL image of each page into the database file,
+syncs it, then writes a new WAL header and truncates the file to 32 bytes. The
+records are gone, but nothing is lost: the pages are in the database file. A
+checkpoint cannot run while a reader holds a snapshot older than the last
+commit. Then an explicit `checkpoint` fails with `CheckpointBusy`. The automatic
+checkpoints are skipped without an error and tried again after a later commit,
+so the WAL keeps growing while the reader holds the snapshot.
 
 ```bash
 xxd target/wal-demo.db-wal

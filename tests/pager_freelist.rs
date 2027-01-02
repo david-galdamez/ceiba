@@ -351,11 +351,11 @@ fn allocation_is_lifo_and_then_grows_the_file() -> anyhow::Result<()> {
 
 #[test]
 fn free_writes_the_free_page_and_the_header_to_disk() -> anyhow::Result<()> {
-    // No reopen (a checkpoint writes back the pool): both writes must already be in the file.
+    // No reopen (a checkpoint copies the WAL pages): both writes must already be in the file.
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 4)?;
     free_all(&mut pager, &[2, 4])?;
-    pager.checkpoint()?; // write-back: dirty frames reach the file at a checkpoint
+    pager.checkpoint()?; // the committed pages reach the file at a checkpoint
 
     let disk = image(&pager, &path)?;
     let header = header_on_disk(&disk)?;

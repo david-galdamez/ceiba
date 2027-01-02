@@ -202,12 +202,23 @@ Rules a driver must follow:
 - `Aggregate` with `explain` set is not a stream. It is one `Text` frame and no
   `Done`.
 
-A stream holds the database lock until its last frame has been sent, so a slow
-reader slows down every other connection. Read the frames as they arrive, and
-do not stop in the middle. The protocol has no cancel frame. If you must stop,
-close the socket: the server notices at its next write, stops the scan and
-releases the lock. A closed socket ends the connection, so use `limit` when you
-only want part of a result.
+A stream inside a write transaction (after `Begin`) runs under the database
+lock. The connection holds that lock until `Commit` or `Abort`, not only until
+the last frame. Writes, DDL, `Begin` and `Checkpoint` from other connections
+wait for it, then get `LockTimeout`.
+
+Any other stream reads from a snapshot and holds no lock, but a slow reader
+keeps its snapshot open. If a commit happens after the snapshot was taken, the
+WAL cannot be emptied until the snapshot ends: an explicit `Checkpoint` gets
+`CheckpointBusy` (409), and the automatic checkpoints are skipped and tried
+again after a later commit. The server checks the age of the snapshot before it
+sends each `Batch`. Past 60 s, it ends the stream with `SnapshotTooOld` (407).
+Inside a read-only transaction, the age counts from `BeginRead`.
+
+Read the frames as they arrive, and do not stop in the middle. The protocol has
+no cancel frame. If you must stop, close the socket: the server notices at its
+next write, stops the scan and releases what the connection holds. A closed
+socket ends the connection, so use `limit` when you only want part of a result.
 
 ## Errors and txn_state
 
@@ -223,7 +234,7 @@ An `Error` reply has this body:
   |------:|-------|---------|
   | 0 | none  | no transaction is open |
   | 1 | open  | a transaction is open and usable |
-  | 2 | doomed | a failed statement doomed the transaction. Only `Abort`, or `Commit` (which then closes it as an abort), ends it. Reads and writes get `TransactionAborted` |
+  | 2 | doomed | a failed statement that had changed a page doomed the transaction. Only `Abort`, or `Commit` (which then closes it as an abort), ends it. Reads and writes get `TransactionAborted` |
   | 3 | lost  | the server aborted the transaction after the idle timeout, or a read-only transaction outlived the snapshot age (407). Every request except `Abort` gets `TransactionTimedOut` (406) until you send `Abort` |
 
 - `message` (`str`): text for people. It never contains document values. Do not
@@ -294,13 +305,21 @@ Connection behaviour after an `Error`:
 ## Transactions and timeouts
 
 - `Begin` (`0x40`) keeps the database lock for this connection until `Commit` or
-  `Abort`. Other connections wait for the lock in order. A statement that waits
-  more than **5 s** gets `LockTimeout` (405), which is retryable.
-- Between `Begin` and `Commit`, statements run inside the transaction, and no
-  other connection can run anything.
-- A failed write **dooms** the transaction (`txn_state` 2). Further reads and
-  writes get `TransactionAborted`. `Abort` ends it. `Commit` on a doomed
-  transaction closes it as an abort and answers `TransactionAborted`.
+  `Abort`. Writes, DDL, `Begin` and `Checkpoint` from other connections wait for
+  the lock in order. A statement that waits more than **5 s** gets `LockTimeout`
+  (405), which is retryable.
+- Between `Begin` and `Commit`, the transaction's statements run under the lock
+  the connection holds. Other connections' reads do not wait. `FindById`,
+  `Count`, `Explain`, `Stats`, `Verify`, `Find`, `Aggregate`, `ListModels`,
+  `ListIndexes` and `BeginRead` run on a snapshot with no lock. They see the
+  last commit, not the open transaction's writes (`Stats` reports the live
+  counters of the buffer pool). `Ping`, and `Commit` or `Abort` with no
+  transaction open, are answered without the lock.
+- A statement that fails **after it has changed a page** dooms the transaction
+  (`txn_state` 2). A statement that fails before it changes any page leaves the
+  transaction open. Further reads and writes of a doomed transaction get
+  `TransactionAborted`. `Abort` ends it. `Commit` on a doomed transaction closes
+  it as an abort and answers `TransactionAborted`.
 - `Commit` or `Abort` with no transaction open gets `NoTransaction` (403), and the
   server answers without taking the lock. The message of this error is "no
   transaction is open". The engine's own text for the same case is "No

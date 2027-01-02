@@ -73,6 +73,8 @@ Rules:
 - For core components (section 3), step 6 includes the owner's code review.
   Present a short review guide with the diff: what changed, why, and what to
   check.
+- For the chapters in `docs/internals/`, Sonnet writes and Opus checks each
+  claim against the code, instead of Haiku.
 
 ## 5. Rust rules
 
@@ -135,6 +137,7 @@ Tests are mandatory, and all checks must pass before every commit:
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --lib
 cargo test
 ```
 
@@ -143,9 +146,10 @@ cargo test
   B+Tree invariants.
 - Crash/recovery tests for the WAL (`tests/crash.rs`, `tests/crash_model.rs`)
   with every change to the WAL, recovery or write order.
-- The CI pipeline in the git repository runs the same checks. A red CI is never
-  merged. CI runs on Linux and macOS on every push and pull request. Windows
-  runs only on pull requests to `main`, because it takes about 10 minutes.
+- The CI pipeline in the git repository runs the same checks (`cargo doc` on
+  Linux only). A red CI is never merged. CI runs on Linux and macOS on every
+  push and pull request. Windows runs only on pull requests to `main`, because
+  it takes about 10 minutes.
 - The Rust version is pinned in `rust-toolchain.toml`. Raise it on purpose, in
   its own commit, which also fixes any new clippy warnings.
 

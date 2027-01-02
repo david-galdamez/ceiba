@@ -4,7 +4,7 @@
 //! pager for [`Database`](crate::catalog::Database), or a
 //! [`DbSnapshot`] for a reader. Every read of the database (find by id,
 //! scans, models, indexes, verify, and the query executor through
-//! [`ReadView::read_model`]) lives here once, so the writer and the readers
+//! `ReadView::read_model`) lives here once, so the writer and the readers
 //! share the code. The view borrows the page source and copies nothing; the
 //! catalog is read from the pages of that source on every call, so there is
 //! no cache that could show a snapshot newer state (ADR 0010, Q13).
@@ -50,7 +50,7 @@ pub struct ReadView<'p> {
 /// (writer view), a [`DbSnapshot`] (reader view) or a [`ReadView`].
 ///
 /// The query functions ([`exec::find`](crate::query::exec::find),
-/// [`aggregate`](crate::query::aggregate), ...) take `&impl ReadSource`.
+/// [`aggregate`](crate::query::aggregate()), ...) take `&impl ReadSource`.
 pub trait ReadSource {
     /// The view of this source.
     ///

@@ -4,10 +4,24 @@ use crate::protocol::{ErrorCode, ProtocolError, TxnState};
 
 /// Why a client call failed.
 ///
-/// Every variant except [`ClientError::Server`] leaves the connection unusable
-/// (the stream may be out of step with the server), so later calls on the same
-/// client return [`ClientError::ConnectionClosed`]. A `Server` error is an
-/// ordinary reply: the connection stays open unless the server closes it.
+/// Some errors leave the connection unusable, because the stream may be out of
+/// step with the server. Later calls on the same client then return
+/// [`ClientError::ConnectionClosed`]. These are `Io`, `Timeout`,
+/// `ConnectionClosed`, `RequestIdMismatch`, a `Protocol` error in a reply, an
+/// `UnexpectedResponse` from a [`Cursor`](super::Cursor), and a `Server` error
+/// with code `ShuttingDown`.
+///
+/// The connection stays usable after:
+///
+/// - Any other `Server` error. It is an ordinary reply, so the connection stays
+///   open unless the server closes it.
+/// - `RequestTooLarge`, and a `Protocol` error from encoding a request. Nothing
+///   was sent.
+/// - `UnexpectedResponse` from a method with one reply. The client does not
+///   mark the connection, but the server broke the protocol.
+///
+/// `BadHandshake` comes only from [`Client::connect`](super::Client::connect),
+/// which then returns no client.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     /// A socket error other than a timeout or a closed connection.

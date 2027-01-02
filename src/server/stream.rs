@@ -1,10 +1,10 @@
 //! Streamed replies (ADR 0017 and ADR 0018): `Find`, `Aggregate`,
 //! `ListModels` and `ListIndexes`.
 //!
-//! The statement runs on a blocking thread under the database lock and hands
-//! finished frames to the connection task through a bounded channel. The
-//! connection only writes them: it knows nothing about batches. An
-//! [`Emitter`] on the blocking side builds the frames.
+//! The statement runs on a blocking thread and hands finished frames to the
+//! connection task through a bounded channel. The connection only writes them:
+//! it knows nothing about batches. An [`Emitter`] on the blocking side builds
+//! the frames.
 //!
 //! A stream is `Batch* Done` or `Batch* Error`. `MORE` is set on every batch
 //! but the last, so the emitter holds one finished batch back until it knows
@@ -12,10 +12,16 @@
 //! and an `Error` can follow any number of batches (the batches before it have
 //! `MORE` set, because the failure was not known when they were sent).
 //!
+//! What the scan reads depends on the session (ADR 0017, amendment 2;
+//! ADR 0019). Inside a write transaction it runs on the database, under the
+//! database lock. Otherwise it runs on a snapshot and takes no lock: a fresh
+//! one, or the one that a read-only transaction holds. A snapshot has a maximum
+//! age, and a stream that passes it ends with `SnapshotTooOld`.
+//!
 //! Backpressure: `blocking_send` waits when the channel is full, so a slow
-//! reader stalls the scan and keeps the lock (ADR 0017, section 4). When the
+//! reader stalls the scan and keeps the lock or the snapshot. When the
 //! connection drops the receiver, `blocking_send` fails, [`Emitter::push`]
-//! returns `Break`, the engine stops the scan and the lock is released.
+//! returns `Break` and the engine stops the scan.
 //!
 //! Frame buffers cross the channel by move. The connection sends each one back
 //! through the `spare` channel after writing it, so a long stream reuses a few

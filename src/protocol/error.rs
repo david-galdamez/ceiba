@@ -8,7 +8,7 @@ use crate::storage::pager::error::PagerError;
 use crate::storage::wal::error::WalError;
 
 /// Why a frame or a body is malformed. Each reason maps to the wire error
-/// `MalformedFrame` (101) in a later step.
+/// `MalformedFrame` (101).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum MalformedReason {
     /// The input ends before the field is complete.

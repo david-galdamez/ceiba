@@ -560,7 +560,7 @@ fn run_txn(
 }
 
 /// Reads the WAL while the pager is alive, checkpoints, then reads the
-/// database and stores the epoch. The pool is write-back, so the database only
+/// database and stores the epoch. The WAL is the write-back store, so the database only
 /// holds `D_n` once the checkpoint copied the WAL images into it.
 fn close_epoch(
     run: &mut Run,

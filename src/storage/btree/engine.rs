@@ -1,8 +1,8 @@
 //! [`BTreeEngine`]: the [`StorageEngine`] implementation over a [`Pager`].
 //!
 //! The engine owns the pager (it is moved in, not cloned or shared), and a
-//! tree handle is a [`BTree`], a root page id. Every operation writes straight
-//! to the file through the pager: nothing is buffered in the engine.
+//! tree handle is a [`BTree`], a root page id. Every operation goes straight to
+//! the pager: nothing is buffered in the engine.
 //!
 //! - [`BTreeEngine::sync`] checkpoints the pager. Every operation is already
 //!   durable in the WAL; dropping the engine checkpoints on a best-effort basis.

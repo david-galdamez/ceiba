@@ -83,6 +83,13 @@ fn failed_creates_leave_no_trace() -> anyhow::Result<()> {
         db.create_model("1bad", None),
         Err(CatalogError::InvalidName(_))
     ));
+    ensure!(
+        db.create_model("1bad", None)
+            .err()
+            .map(|e| e.to_string())
+            .as_deref()
+            == Some("Invalid name: name must start with an ASCII letter")
+    );
     ensure!(matches!(
         db.create_model("fresh", Some(r#"{"bogus":1}"#)),
         Err(CatalogError::InvalidSchema { .. })

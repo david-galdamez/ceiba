@@ -16,7 +16,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
@@ -24,6 +24,11 @@ use ceiba::catalog::Database;
 use ceiba::server::{Server, ServerConfig, ServerHandle};
 use ceiba::storage::pager::disk::PagerOptions;
 use tempfile::TempDir;
+
+#[path = "support/repl_session.rs"]
+mod repl_session;
+
+use repl_session::{Session, last_uuid, scan_uuids};
 
 /// A server on a temporary database and a loopback port chosen by the OS.
 struct TestServer {
@@ -62,110 +67,28 @@ impl TestServer {
 /// In a script line, stands for the last UUID printed so far.
 const ID_PLACEHOLDER: &str = concat!("{", "id", "}");
 
-/// A child process driven line by line.
-struct Session {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: ChildStdout,
-}
-
-impl Session {
-    fn spawn(mut command: Command) -> anyhow::Result<Self> {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let stdin = child.stdin.take().context("no stdin")?;
-        let stdout = child.stdout.take().context("no stdout")?;
-        Ok(Self {
-            child,
-            stdin: Some(stdin),
-            stdout,
-        })
-    }
-
-    /// Reads until the output ends with a prompt: the process is waiting for
-    /// the next line.
-    fn read_to_prompt(&mut self) -> anyhow::Result<String> {
-        let mut seen = Vec::new();
-        let mut chunk = [0u8; 4096];
-        while !seen.ends_with(b"$ ") {
-            let n = self.stdout.read(&mut chunk)?;
-            ensure!(n != 0, "process closed stdout early: {seen:?}");
-            seen.extend_from_slice(chunk.get(..n).unwrap_or_default());
+/// Runs `lines` through `command` and returns the whole transcript.
+fn run(command: Command, lines: &[&str]) -> anyhow::Result<String> {
+    let mut session = Session::spawn(command, Stdio::null())?;
+    let mut transcript = session.read_to_prompt()?;
+    let mut last_id = String::new();
+    for line in lines {
+        // UUID v7 ids of the same millisecond are not ordered: wait for
+        // the clock to tick so scan order is insertion order.
+        std::thread::sleep(Duration::from_millis(2));
+        let line = line.replace(ID_PLACEHOLDER, &last_id);
+        session.send(&line)?;
+        if line == "exit" {
+            break;
         }
-        Ok(String::from_utf8(seen)?)
-    }
-
-    /// Runs `lines` and returns the whole transcript.
-    fn run(mut self, lines: &[&str]) -> anyhow::Result<String> {
-        let mut transcript = self.read_to_prompt()?;
-        let mut last_id = String::new();
-        for line in lines {
-            // UUID v7 ids of the same millisecond are not ordered: wait for
-            // the clock to tick so scan order is insertion order.
-            std::thread::sleep(Duration::from_millis(2));
-            let line = line.replace(ID_PLACEHOLDER, &last_id);
-            let stdin = self.stdin.as_mut().context("stdin closed")?;
-            stdin.write_all(line.as_bytes())?;
-            stdin.write_all(b"\n")?;
-            stdin.flush()?;
-            if line == "exit" {
-                break;
-            }
-            let reply = self.read_to_prompt()?;
-            if let Some(id) = last_uuid(&reply) {
-                last_id = id;
-            }
-            transcript.push_str(&reply);
+        let reply = session.read_to_prompt()?;
+        if let Some(id) = last_uuid(&reply) {
+            last_id = id;
         }
-        drop(self.stdin.take());
-        let mut rest = String::new();
-        self.stdout.read_to_string(&mut rest)?;
-        transcript.push_str(&rest);
-        let status = self.child.wait()?;
-        ensure!(status.success(), "process exited with {status}");
-        Ok(transcript)
+        transcript.push_str(&reply);
     }
-}
-
-fn is_uuid(bytes: &[u8]) -> bool {
-    bytes.len() == 36
-        && bytes.iter().enumerate().all(|(i, c)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                *c == b'-'
-            } else {
-                c.is_ascii_hexdigit()
-            }
-        })
-}
-
-/// Calls `f` with each UUID-shaped token and each other character.
-fn scan_uuids(text: &str, mut f: impl FnMut(Result<&str, char>)) {
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
-        match rest.get(..36) {
-            Some(head) if is_uuid(head.as_bytes()) => {
-                f(Ok(head));
-                rest = rest.get(36..).unwrap_or_default();
-            }
-            _ => {
-                f(Err(c));
-                rest = rest.get(c.len_utf8()..).unwrap_or_default();
-            }
-        }
-    }
-}
-
-fn last_uuid(text: &str) -> Option<String> {
-    let mut last = None;
-    scan_uuids(text, |t| {
-        if let Ok(id) = t {
-            last = Some(id.to_owned());
-        }
-    });
-    last
+    transcript.push_str(&session.finish()?);
+    Ok(transcript)
 }
 
 /// The normalisation described in the module comment.
@@ -230,9 +153,9 @@ fn client(addr: SocketAddr) -> Command {
 /// Returns the client's normalised transcript for extra checks.
 fn parity(lines: &[&str]) -> anyhow::Result<String> {
     let dir = tempfile::tempdir()?;
-    let repl_out = Session::spawn(repl(&dir.path().join("repl.db")))?.run(lines)?;
+    let repl_out = run(repl(&dir.path().join("repl.db")), lines)?;
     let server = TestServer::start()?;
-    let client_out = Session::spawn(client(server.addr()?))?.run(lines)?;
+    let client_out = run(client(server.addr()?), lines)?;
     let (a, b) = (normalise(&repl_out), normalise(&client_out));
     if a != b {
         bail!("outputs differ\nscript: {lines:#?}\n--- repl ---\n{a}\n--- client ---\n{b}");
@@ -519,19 +442,22 @@ fn begin_read_holds_a_snapshot_and_refuses_writes() -> anyhow::Result<()> {
     // `begin-read` exists only in the client (the REPL has no snapshot
     // commands), so this script has no parity run.
     let server = TestServer::start()?;
-    let out = Session::spawn(client(server.addr()?))?.run(&[
-        "create-model m",
-        "insert m {\"a\":1}",
-        "begin-read",
-        "count m",
-        "insert m {\"a\":2}",
-        "begin-read",
-        "commit",
-        "count m",
-        "begin-read",
-        "abort",
-        "begin-read",
-    ])?;
+    let out = run(
+        client(server.addr()?),
+        &[
+            "create-model m",
+            "insert m {\"a\":1}",
+            "begin-read",
+            "count m",
+            "insert m {\"a\":2}",
+            "begin-read",
+            "commit",
+            "count m",
+            "begin-read",
+            "abort",
+            "begin-read",
+        ],
+    )?;
     // begin-read, count, refused insert, nested begin-read, commit, count
     // (the refused insert did not happen), begin-read, abort, begin-read.
     let want = "$ OK\n$ 1\n$ error: the transaction is read-only\n\

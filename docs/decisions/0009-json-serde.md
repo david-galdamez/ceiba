@@ -140,3 +140,19 @@ stays an ordinary object.
 Consequence: in `Extended` mode, a user object such as `{"$date": 5}` cannot
 be stored as an ordinary object. This is accepted, because `$` keys are
 reserved for operators (ADR 0012).
+
+## Amendment 2 (2027-01-01): `_id` in REPL insert and replace
+
+- Status: accepted (correction to the Users list of amendment 1, 2027-01-01)
+
+The Users list of amendment 1 says that the output of `scan` and `query` can be
+inserted again. That is true only for the extended forms. It is not true for
+`_id`. The REPL `insert` and `replace` write `_id` first, then parse the JSON
+(`src/cmd/repl.rs`, `insert` and `replace`). An `_id` key in the input is a
+second `_id`, so it gives `DuplicateKey` (test `insert_with_user_id_fails`).
+
+- The extended forms are read, as amendment 1 says.
+- To insert a line of `scan` output again, copy only the document after ` : `
+  and remove its `_id` first.
+- `insert` and `replace` keep their behaviour. They do not accept a client
+  `_id`. Changing that needs its own decision.

@@ -72,7 +72,8 @@ struct HorizonState {
 /// writer's borrow. The writer-only state stays in [`Pager`].
 ///
 /// Lock order: pool, then index, then horizon (the horizon lock is a leaf: it
-/// is never held while taking another lock, and today no thread nests any two).
+/// is never held while taking another lock). Only [`Shared::fill_if_latest`]
+/// nests two: pool, then index.
 /// No file I/O happens under the pool lock. A WAL read by a reader runs under
 /// the index read lock, and the checkpoint resets the WAL under the index
 /// write lock. A panic while a thread holds any of these locks poisons it; the accessors map
@@ -339,31 +340,33 @@ impl Shared {
 /// Page N lives at byte offset `N * page_size`. Page 0 holds the file header
 /// and is managed by the pager itself. The pager stamps the checksum of every
 /// page it writes and verifies it on every page it reads (when a page is loaded
-/// from the file; a cached page is trusted, ADR 0007). Pages read from the file
-/// are kept in a fixed-size buffer pool with CLOCK eviction. The pool is
-/// a read cache (ADR 0019): commit makes an operation durable in the WAL,
-/// indexes its images and installs them as clean frames. The WAL is the
-/// write-back store: the data file is written only at a checkpoint and by
-/// recovery, never on eviction and never at commit, whatever the pool
-/// capacity. A read that misses the pool takes the newest committed image from
-/// the WAL through the WAL index, else the file.
+/// from the WAL or the file; a cached page is trusted, ADR 0007). Pages are
+/// kept in a fixed-size buffer pool with CLOCK eviction. The pool is a read
+/// cache (ADR 0019): commit makes an operation durable in the WAL, indexes its
+/// images and installs them as clean frames. The WAL is the write-back store:
+/// the data file is written only at a checkpoint and by recovery (and page 0 by
+/// `create` and `open`, ADR 0023), never on eviction and never at commit,
+/// whatever the pool capacity. A read that misses the pool takes the newest
+/// committed image from the WAL through the WAL index, else the file.
 ///
 /// The committed state (file, pool, WAL index, horizon) lives in an
 /// `Arc<Shared>` behind `std::sync` locks, so `Pager` is `Send + Sync`. A panic
 /// under one of those locks poisons the pager ([`PagerError::Poisoned`]).
 ///
 /// Every change runs inside an atomic operation (ADR 0006): the changed pages
-/// are held in memory and, at commit, written to the WAL as one record and then
-/// to the file. Public writers called outside [`Pager::atomic`] run as their
-/// own one-call operation (autocommit).
+/// are held in memory and, at commit, written to the WAL as one record. The
+/// database file gets them at a later checkpoint. Public writers called outside
+/// [`Pager::atomic`] run as their own one-call operation (autocommit).
 #[derive(Debug)]
 pub struct Pager {
-    /// The committed state shared with future readers (ADR 0019).
+    /// The committed state shared with readers (ADR 0019).
     shared: Arc<Shared>,
-    /// In-memory copy of the file header. Always matches page 0 on disk.
+    /// The writer's copy of the file header: the last commit plus the changes
+    /// of the open operation. Page 0 of the database file can be older until a
+    /// checkpoint or recovery.
     file_header: FileHeader,
-    /// One page of reusable memory for writing page 0, so updating the header
-    /// does not allocate.
+    /// One page of reusable memory: it encodes page 0, so updating the header
+    /// does not allocate, and it holds each image a checkpoint copies.
     scratch: Box<[u8]>,
     /// The write-ahead log (ADR 0006). Holds the records since the last
     /// checkpoint.
@@ -482,8 +485,8 @@ impl Pager {
     ///   - [`PagerError::FileSizeMismatch`] if the file is shorter than one
     ///     page.
     ///   - [`PagerError::Corrupted`] with page 0 and
-    ///     [`PageError::ChecksumMismatch`](crate::storage::pager::error::PageError::ChecksumMismatch)
-    ///     if the checksum of the whole page 0 is wrong.
+    ///     [`PageError::ChecksumMismatch`] if the checksum of the whole page 0
+    ///     is wrong.
     /// - [`PagerError::Wal`] if the WAL header is corrupt or its page size
     ///   differs from the database's. Checked during recovery.
     /// - [`PagerError::FileTooSmall`] if the file is shorter than 512 bytes.
@@ -492,8 +495,8 @@ impl Pager {
     /// - [`PagerError::FileSizeMismatch`] if the file length is not
     ///   `page_count * page_size`.
     /// - [`PagerError::Corrupted`] with page 0 and
-    ///   [`PageError::ChecksumMismatch`](crate::storage::pager::error::PageError::ChecksumMismatch)
-    ///   if the checksum of the whole page 0 is wrong.
+    ///   [`PageError::ChecksumMismatch`] if the checksum of the whole page 0 is
+    ///   wrong.
     /// - [`PagerError::Io`] if the flag was not set and the directory fsync or
     ///   the write of page 0 fails.
     pub fn open(path: &Path) -> Result<Self, PagerError> {
@@ -781,9 +784,9 @@ impl Pager {
     /// still holds the old free page until the caller writes it.
     ///
     /// If the free list is empty, raises `page_count` by one and writes the
-    /// file header. The file itself grows when the operation commits, and the
-    /// new page is filled with zeros, so reading it fails the checksum until
-    /// its first [`Pager::write_page`].
+    /// file header. The database file itself grows at a later checkpoint. Until
+    /// its first [`Pager::write_page`] the new page reads as zeros, so reading
+    /// it fails the checksum.
     ///
     /// Does not sync. Runs as its own operation unless called inside
     /// [`Pager::atomic`].
@@ -914,8 +917,9 @@ impl Pager {
         self.checkpoint_inner().map(|_| ())
     }
 
-    /// Checkpoint (ADR 0006, D8; ADR 0019; _Database Internals_, Ch. 5): the
-    /// only place, with recovery, that writes the database file.
+    /// Checkpoint (ADR 0006, D8; ADR 0019; _Database Internals_, Ch. 5): with
+    /// recovery, the only place that copies committed pages into the database
+    /// file.
     ///
     /// Runs only when no snapshot is pinned below the WAL end (the smallest
     /// pinned LSN is at or beyond it): the file would otherwise show a reader
@@ -1134,10 +1138,11 @@ impl Pager {
     /// outer one: an `Err` from a nested call only aborts if the caller
     /// propagates it out of the outer closure.
     ///
-    /// Commit (D5) encodes one WAL record with every changed page, appends
-    /// and fsyncs it, writes the pages to the database file and sets its
-    /// length. An operation that changed nothing writes no record. This is
-    /// the "no-steal, no-force" policy of _Database Internals_, Ch. 5.
+    /// Commit (D5; ADR 0019) encodes one WAL record with every changed page,
+    /// appends and fsyncs it, then updates the WAL index, the buffer pool and
+    /// the horizon. It does not write the database file: a checkpoint does. An
+    /// operation that changed nothing writes no record. This is the "no-steal,
+    /// no-force" policy of _Database Internals_, Ch. 5.
     ///
     /// # Errors
     ///
@@ -1147,8 +1152,9 @@ impl Pager {
     /// - [`PagerError::Wal`] if the record cannot be encoded (the operation is
     ///   discarded and the pager stays usable) or cannot be appended or
     ///   fsynced (the pager is poisoned).
-    /// - [`PagerError::Io`] if applying the pages to the database file fails
-    ///   after the fsync (the pager is poisoned; reopen to recover).
+    /// - Any other [`PagerError`] if updating the WAL index, the buffer pool or
+    ///   the horizon fails after the fsync (the pager is poisoned; reopen to
+    ///   recover).
     /// - [`PagerError::Io`] or [`PagerError::Wal`] if the automatic checkpoint
     ///   after the commit fails. The operation is already durable in the WAL;
     ///   the pager is poisoned and reopening recovers it.
@@ -1859,8 +1865,8 @@ mod tests {
         Ok(())
     }
 
-    /// A poisoned pager holding dirty frames must not write them back when
-    /// dropped (the WAL covers them), and reopening recovers every commit.
+    /// A poisoned pager must not write its committed pages to the database file
+    /// when dropped (the WAL covers them), and reopening recovers every commit.
     #[test]
     fn poisoned_drop_keeps_dirty_frames_off_the_file_and_recovers() -> Result<()> {
         let dir = tempfile::tempdir()?;

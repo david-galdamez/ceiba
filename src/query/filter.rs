@@ -7,7 +7,7 @@
 //! filter inside `$and`/`$or`/`$nor` counts 1 (the logical key itself counts
 //! 0), plus whatever that filter contains.
 //!
-//! The location of a problem is a stack-allocated [`Trail`], rendered to a
+//! The location of a problem is a stack-allocated `Trail`, rendered to a
 //! `String` only on failure. Recursion is bounded by the document depth
 //! (`MAX_DEPTH`).
 
