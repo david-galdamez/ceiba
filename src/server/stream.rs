@@ -170,12 +170,13 @@ impl Emitter {
 
     /// Sends the end of the stream: the last batch and `Done`, or the batches
     /// and an `Error`. A stream whose last batches cannot be sent (too old, or
-    /// a frame that cannot be built) ends with the `Error`. Does nothing when
-    /// the receiver is gone.
+    /// a frame that cannot be built) ends with the `Error`. `state` gives the
+    /// `txn_state` of that frame from the code it sends, which need not be the
+    /// one in `result`. Does nothing when the receiver is gone.
     fn finish(
         &mut self,
         result: Result<Ending, ExecError>,
-        state: TxnState,
+        state: impl FnOnce(ErrorCode) -> TxnState,
     ) -> Result<Outcome, ProtocolError> {
         // Send the last batches before choosing the ending: this can expire
         // the stream or set a fault, and then there must be no `Done`.
@@ -208,7 +209,7 @@ impl Emitter {
                 self.flush(true);
                 let code = e.code();
                 let mut buf = self.buffer();
-                write_error(&mut buf, self.request_id, code, state, &e)?;
+                write_error(&mut buf, self.request_id, code, state(code), &e)?;
                 self.send(buf);
                 Ok(if code == ErrorCode::Poisoned {
                     Outcome::Fatal
@@ -299,10 +300,6 @@ pub(super) fn execute_stream(
 ) -> Result<Outcome, ProtocolError> {
     let request = Request::decode(opcode, body)?;
     let result = run(src, &request, emitter);
-    let state = result
-        .as_ref()
-        .err()
-        .map_or(TxnState::None, |e| state(e.code()));
     emitter.finish(result, state)
 }
 
@@ -333,9 +330,9 @@ pub(super) fn execute_snapshot_stream(
             let request = Request::decode(opcode, body)?;
             let result = run(&snapshot, &request, emitter);
             drop(snapshot);
-            emitter.finish(result, TxnState::None)
+            emitter.finish(result, |_| TxnState::None)
         }
-        Err(e) => emitter.finish(Err(ExecError::Pager(e)), TxnState::None),
+        Err(e) => emitter.finish(Err(ExecError::Pager(e)), |_| TxnState::None),
     }
 }
 
@@ -441,7 +438,8 @@ fn list_indexes(db: &impl ReadSource, model: &str, em: &mut Emitter) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::FrameHeader;
+    use crate::protocol::{FrameHeader, opcode};
+    use crate::storage::pager::disk::PagerOptions;
     use anyhow::{Context, bail, ensure};
     use tokio::sync::mpsc;
 
@@ -506,7 +504,7 @@ mod tests {
             ensure!(em.push(&doc(i)?).is_continue());
         }
         em.expire_at(deadline);
-        em.finish(end, TxnState::None)?;
+        em.finish(end, |_| TxnState::None)?;
         drop(em);
         let mut seen = Vec::new();
         while let Ok(frame) = rx.try_recv() {
@@ -596,6 +594,40 @@ mod tests {
     }
 
     #[test]
+    fn an_expired_stream_reports_the_state_of_snapshot_too_old() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("t.db");
+        let mut db = crate::catalog::Database::create(&path, PagerOptions::default())?;
+        db.create_model("m", None)?;
+        let (tx, mut rx) = mpsc::channel(8);
+        let (_spare_tx, spare_rx) = std::sync::mpsc::channel();
+        let mut em = Emitter::new(tx, spare_rx, 9, 1024);
+        // The scan succeeds: only `finish` finds the stream expired.
+        em.expire_at(Some(Instant::now()));
+        execute_stream(&db, opcode::LIST_MODELS, &[], &mut em, |code| {
+            if code == ErrorCode::SnapshotTooOld {
+                TxnState::Lost
+            } else {
+                TxnState::Open
+            }
+        })?;
+        let frame = rx.try_recv()?;
+        let body = frame.get(HEADER_LEN..).context("body")?;
+        let reply = Response::decode(response_opcode::ERROR, false, body)?;
+        ensure!(
+            matches!(
+                reply,
+                Response::Error {
+                    txn_state: TxnState::Lost,
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_deadline_before_the_last_flush_ends_in_snapshot_too_old() -> anyhow::Result<()> {
         // 4 batches (3, 3, 3, 1): the pushes send the first two.
         let seen = run_emitter_until(10, 120, Some(Instant::now()), Ok(Ending::Done))?;
@@ -632,7 +664,7 @@ mod tests {
         ensure!(em.push(&doc(2)?).is_break());
         ensure!(em.push(&doc(3)?).is_break());
         // Finishing sends nothing and does not panic or block.
-        em.finish(Ok(Ending::Done), TxnState::None)?;
+        em.finish(Ok(Ending::Done), |_| TxnState::None)?;
         Ok(())
     }
 
@@ -644,7 +676,7 @@ mod tests {
         let mut em = Emitter::new(tx, spare_rx, 9, 1);
         ensure!(em.current.capacity() >= 4096, "the spare buffer is reused");
         ensure!(em.push(&doc(0)?).is_continue());
-        em.finish(Ok(Ending::Done), TxnState::None)?;
+        em.finish(Ok(Ending::Done), |_| TxnState::None)?;
         let first = rx.try_recv()?;
         ensure!(matches!(decode(&first)?, Seen::Batch { more: false, .. }));
         Ok(())
