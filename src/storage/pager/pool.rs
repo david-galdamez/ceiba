@@ -18,7 +18,7 @@ pub struct PoolStats {
     /// Frames reused for another page by CLOCK.
     pub evictions: u64,
     /// Page writes made by checkpoints (ADR 0019). The pager adds them with
-    /// [`BufferPool::count_write_backs`]; eviction never writes.
+    /// `BufferPool::count_write_backs`; eviction never writes.
     pub write_backs: u64,
 }
 

@@ -1,6 +1,6 @@
 # Phase 14: documentation
 
-Status: in progress. Steps 0 and 1 are done. Steps 2 to 14 are pending.
+Status: in progress. Steps 0 to 2 are done. Steps 3 to 14 are pending.
 Steps 0 to 8 go in the first pull request to `develop`. Steps 9 to 14 go in the
 second.
 
@@ -140,8 +140,9 @@ Five automatic checks, with no new dependencies:
 5. **`cargo doc --no-deps --lib`** with `RUSTDOCFLAGS="-D warnings"`, on Linux
    only, in CI.
 
-Cost: items 1 to 4 add seconds to `cargo test`; item 5 under a minute. Step 2
-measures it. Push runs take about 4 to 5 minutes today.
+Cost: items 1 to 4 add seconds to `cargo test`. Item 5 takes about 14 seconds
+for a clean doc build of the crate and its dependencies (a local measure from
+step 2, on 12 cores; not a CI time). Push runs take about 4 to 5 minutes today.
 
 Rule for AGENTS.md: a change to a command, option, limit, error code or
 documented behaviour updates its source document in the same commit. Tests
@@ -177,7 +178,7 @@ It is not committed.
 |------|--------|-------------|------|--------|
 | 0 | This file. The README row 14 links to it. | Review | Haiku | Done |
 | 1 | Fix findings 1 to 9 in place. Add a dated correction to ADR 0009. | Each fix cites the code in the review guide | Haiku; Sonnet checks | Done |
-| 2 | Fix finding 10 and the 24 rustdoc problems. Add `cargo doc` to CI. | `cargo doc` with warnings denied is clean. The CI time is noted. | Sonnet | Pending |
+| 2 | Fix finding 10 and the 24 rustdoc problems. Add `cargo doc` to CI. | `cargo doc` with warnings denied is clean. The CI time is noted. | Sonnet | Done |
 | 3 | `tests/docs.rs`: the link test and the transcript runner. Error code and opcode checks. | Break one link and one transcript output by hand. Both must fail. | Sonnet | Pending |
 | 4 | `docs/guides/getting-started.md` | Transcript test | Haiku | Pending |
 | 5 | `docs/guides/data-and-queries.md`. Remove the moved README text. | Transcript test | Haiku | Pending |

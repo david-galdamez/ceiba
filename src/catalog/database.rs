@@ -3,7 +3,7 @@
 //!
 //! The file header `catalog_root` points to the catalog tree, a B+Tree whose
 //! keys are model names and whose values are descriptors
-//! ([`descriptor`](crate::catalog::descriptor)). There is no catalog cache:
+//! ([`descriptor`]). There is no catalog cache:
 //! every operation reads the catalog (ADR 0010, Q13).
 
 // shortcut: catalog bound to the B+Tree engine, generalize when a second engine exists
@@ -605,7 +605,7 @@ impl Database {
 
     /// Opens a cursor over the documents of `model` between `lower` and
     /// `upper` (keys are the 16 bytes of the `_id`), in `dir` order. Values
-    /// are the document bytes ([`EngineCursor::next_entry`]).
+    /// are the document bytes (`EngineCursor::next_entry`).
     ///
     /// # Errors
     ///
@@ -637,7 +637,7 @@ impl Database {
 
     /// Checks the catalog tree, every model tree and every index tree, and
     /// that every page of the file is in exactly one of them or on the free
-    /// list ([`verify_file`]). Then, for each model with indexes, checks that
+    /// list (`verify_file`). Then, for each model with indexes, checks that
     /// every document's key is in each index, that unique indexes have no
     /// duplicate prefix, and that each index has as many entries as the model
     /// has documents (ADR 0014, decision 12).

@@ -3,7 +3,7 @@
 //! One database runs four logged operations (create a model, insert a
 //! document, drop the model, create it again) with the checkpoint off, so the
 //! four records stay in the WAL. The database file is read after the
-//! bootstrap, while the pager is alive: the pool is write-back, so it still
+//! bootstrap, while the pager is alive: the WAL is the write-back store, so it still
 //! holds the empty catalog (`D0`). Every cut of the WAL is then restored with
 //! `D0` in a fresh directory, and `Database::open` must recover to the state
 //! of the last record that is complete.

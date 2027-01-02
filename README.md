@@ -482,14 +482,15 @@ A client for another language can follow the
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --lib
 cargo test
 ```
 
-All three must pass before every commit. The
-[CI workflow](.github/workflows/ci.yml) runs the same three commands on every
-push and pull request on Linux and macOS. On Windows it runs only for pull
-requests to `main`, because it is slow. See [AGENTS.md](AGENTS.md) for the
-development workflow and coding rules.
+All of them must pass before every commit. The
+[CI workflow](.github/workflows/ci.yml) runs the same commands on every push
+and pull request on Linux and macOS, except `cargo doc`, which runs on Linux
+only. On Windows it runs only for pull requests to `main`, because it is slow.
+See [AGENTS.md](AGENTS.md) for the development workflow and coding rules.
 
 ## References
 

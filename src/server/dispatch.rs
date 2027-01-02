@@ -1,7 +1,8 @@
 //! Runs one statement on the database and writes its reply frame (ADR 0018).
 //!
 //! Everything here is synchronous: the caller (`session`) runs it on a
-//! blocking thread while it holds the database lock (ADR 0017). The reply is
+//! blocking thread, either while it holds the database lock (ADR 0017) or, for
+//! a read outside a write transaction, on a snapshot (ADR 0019). The reply is
 //! written straight into the connection's write buffer, header included, so no
 //! intermediate reply value is built. Error messages are the engine's `Display`
 //! text, written into the same buffer; they never hold document values
@@ -41,7 +42,8 @@ const MAX_TEXT: usize = 65_535;
 pub(super) enum Route {
     /// `Ping`: answered without the database.
     Ping,
-    /// A statement that [`execute`] runs under the database lock.
+    /// A statement with one reply frame, run under the database lock or on a
+    /// snapshot.
     Statement,
     /// A request that streams batches (`stream`).
     Streaming,

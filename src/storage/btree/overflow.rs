@@ -20,8 +20,8 @@
 //!
 //! - In-memory views with no I/O: [`OverflowPage`] (read) and
 //!   [`OverflowPageMut`] (write). Errors are [`NodeError`].
-//! - Chain operations over the pager: [`write_chain`], [`read_value`] and
-//!   [`free_chain`]. Errors are [`BTreeError`]. Reading and freeing share one
+//! - Chain operations over the pager: `write_chain`, [`read_value`] and
+//!   `free_chain`. Errors are [`BTreeError`]. Reading and freeing share one
 //!   validating walker, so both reject the same corrupt chains.
 
 use std::ops::Range;

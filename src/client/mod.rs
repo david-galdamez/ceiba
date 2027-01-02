@@ -297,7 +297,7 @@ impl Client {
 }
 
 /// Turns an `Error` reply into [`ClientError::Server`]; any other response is
-/// passed through. Later steps reuse this for every statement.
+/// passed through.
 fn into_result(response: Response<'_>) -> Result<Response<'_>, ClientError> {
     match response {
         Response::Error {

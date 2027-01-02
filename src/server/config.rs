@@ -16,7 +16,7 @@ use crate::catalog::Database;
 /// in-memory state it cannot trust. It is `None` in every real configuration.
 ///
 /// A hook made with [`FaultHook::new`] runs for statements that take the lock
-/// (writes, and every statement inside a transaction). A hook made with
+/// (writes, and every statement inside a write transaction). A hook made with
 /// [`FaultHook::on_read`] runs for reads served from a snapshot, which take no
 /// lock and so have no database to give (ADR 0019).
 #[derive(Clone)]

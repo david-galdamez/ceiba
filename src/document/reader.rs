@@ -103,7 +103,7 @@ impl<'a> Container<'a> {
 /// A borrowed value. Named `Value` to avoid a clash with `btree::node::ValueRef`.
 ///
 /// No `PartialEq`: the bytes are not canonical (ADR 0008), so comparing
-/// containers must compare values, which is Phase 7.
+/// containers must compare values (see `document::order`).
 #[derive(Debug, Clone, Copy)]
 pub enum Value<'a> {
     /// Tag 0.
@@ -186,7 +186,7 @@ impl<'a> ObjectRef<'a> {
 
     /// Follows a dotted path such as `"a.b.2.c"`. A segment is a key on an
     /// object; on an array it must be all digits and indexes the array. No
-    /// fan-out over arrays (Phase 7).
+    /// fan-out over arrays (filters use `query::path::visit_path` for that).
     #[must_use]
     pub fn get_path(&self, path: &str) -> Option<Value<'a>> {
         let mut segments = path.split('.');

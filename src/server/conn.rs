@@ -389,7 +389,8 @@ impl Conn<'_> {
         }
     }
 
-    /// Runs a statement under the database lock and writes its reply.
+    /// Runs a statement (under the database lock or on a snapshot) and writes
+    /// its reply.
     async fn statement(
         &mut self,
         header: &FrameHeader,
@@ -412,7 +413,8 @@ impl Conn<'_> {
     /// Runs a streaming request: the blocking executor builds the frames and
     /// this task only writes them, each under the write timeout. When a write
     /// fails the receiver is dropped before waiting for the executor, so its
-    /// `blocking_send` fails, the scan stops and the lock is released.
+    /// `blocking_send` fails and the scan stops, which frees its lock or
+    /// snapshot.
     async fn stream(
         &mut self,
         header: &FrameHeader,

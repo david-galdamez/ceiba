@@ -23,4 +23,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      # Broken doc links. The result is the same on every platform.
+      - run: cargo doc --no-deps --lib
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
       - run: cargo test

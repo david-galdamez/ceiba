@@ -5,7 +5,7 @@
 //! every insert and replace. Nothing is compiled and nothing is allocated on
 //! success.
 //!
-//! The location of a problem is tracked as a [`Trail`]: a linked list of
+//! The location of a problem is tracked as a `Trail`: a linked list of
 //! segments that lives on the call stack and borrows the keys from the schema
 //! or the document. The path `String` is built from it only when an error is
 //! returned.
