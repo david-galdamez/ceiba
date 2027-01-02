@@ -55,11 +55,10 @@ Every command, option and limit is listed in the
 
 A transaction groups reads, writes and DDL into one unit: either all of it is
 committed, or none of it, even after a crash. `begin` starts one, and `commit`
-or `abort` ends it. The Rust API has `Database::{begin, commit, abort,
-in_transaction}` and `transaction(closure)`, which commits on `Ok` and aborts on
-`Err`. `sync` and `set_pool_capacity` are refused while a transaction is open.
-Isolation, failed statements, the lock and the limits are in the
-[operations guide](docs/guides/operations.md#transactions).
+or `abort` ends it. Isolation, failed statements, the lock and the limits are
+in the [operations guide](docs/guides/operations.md#transactions). The Rust
+methods are in the
+[library guide](docs/guides/rust-library.md#transactions).
 
 ## Architecture
 
@@ -141,6 +140,8 @@ option and limit:
 - [Reference](docs/guides/reference.md): every command, option and limit.
 - [Operations](docs/guides/operations.md): the two files, durability,
   checkpoints, transactions, timeouts, the server, and a lost WAL.
+- [Rust library](docs/guides/rust-library.md): embed the database, or call a
+  server with the client.
 
 ### Inspect a database file
 

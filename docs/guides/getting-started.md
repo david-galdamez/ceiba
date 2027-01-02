@@ -204,5 +204,6 @@ that drops the changes that were only in the lost file.
 - The [reference](reference.md): every command, option and limit.
 - The [operations guide](operations.md): the two files, durability,
   transactions, timeouts and the server.
+- The [Rust library guide](rust-library.md), to use Ceiba from your program.
 - The [wire protocol guide](wire-protocol.md), for a client in another language.
 - The [pager file guide](inspect-pager-file.md), for the bytes of the files.

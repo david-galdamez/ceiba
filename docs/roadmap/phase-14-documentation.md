@@ -1,6 +1,6 @@
 # Phase 14: documentation
 
-Status: in progress. Steps 0 to 7 are done. Steps 8 to 14 are pending.
+Status: in progress. Steps 0 to 8 are done. Steps 9 to 14 are pending.
 Steps 0 to 8 go in the first pull request to `develop`. Steps 9 to 14 go in the
 second.
 
@@ -203,7 +203,7 @@ It is not committed.
 | 5 | `docs/guides/data-and-queries.md`. Remove the moved README text. | Transcript test | Haiku | Done |
 | 6 | `docs/guides/reference.md` and its tests. Remove the moved README text. | Reference test | Sonnet (tests); Haiku (text) | Done |
 | 7 | `docs/guides/operations.md`. Remove the moved README text. | The owner follows the `--recreate-wal` section | Haiku; Sonnet checks | Done |
-| 8 | `docs/guides/rust-library.md` as doctests | `cargo test --doc` | Sonnet | Pending |
+| 8 | `docs/guides/rust-library.md` as doctests | `cargo test --doc` | Sonnet | Done |
 | 9 | `docs/internals/overview.md`. The README is reduced to its final form. | Claims list; second check; links | Sonnet writes; Opus checks | Pending |
 | 10 | `docs/internals/pages-and-btree.md` | Claims list; second check; owner review | Sonnet writes; Opus checks | Pending |
 | 11 | `docs/internals/durability.md` | Same as step 10 | Sonnet writes; Opus checks | Pending |
