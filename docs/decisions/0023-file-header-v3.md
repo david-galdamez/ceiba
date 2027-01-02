@@ -108,6 +108,13 @@ exists, so it cannot stay in a start script and hide the next loss.
 - **After `--recreate-wal`, run `verify`.** If the WAL was lost in the middle of a
   checkpoint, the file can hold a mix of old and new pages. LSNs can also go
   backwards, as in ADR 0006.
+- **`--recreate-wal` does not always work.** It refuses a file whose page 0 was
+  damaged, or does not match the file length, because the WAL was lost in the
+  middle of a checkpoint. If `--recreate-wal` itself is interrupted, it can
+  leave an incomplete WAL, which must be deleted before trying again.
+- **A damaged page 0 can hide `MissingWal`.** The flag is read after the header
+  fields are decoded. If they do not decode, `open` returns `Corrupted`. Nothing
+  is created or changed in that case either.
 - **An old WAL next to a newer database file is not detected.** Neither is the
   WAL of another database with the same page size.
 - **One more fsync when a database is created.** Commits and checkpoints cost

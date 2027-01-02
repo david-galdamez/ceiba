@@ -65,9 +65,10 @@ One commit per step on `feat/wal`.
 ## Known limits and follow-ups
 
 - One fsync per operation in `SyncMode::Full`. Group commit comes later.
-- A missing WAL is recreated empty: committed operations that were not
-  checkpointed are lost without an error (ADR 0006, Consequences). A file
-  header v3 with `checkpoint_lsn` would detect it.
+- Until ADR 0023, a missing WAL was recreated empty: committed operations that
+  were not checkpointed were lost without an error (ADR 0006, Consequences).
+  ADR 0023 makes it an error (`PagerError::MissingWal`) when the database
+  requires its WAL. It does not bring the lost commits back.
 - Corruption in the middle of the WAL drops every record after it without an
   error.
 - Full page images double the bytes written per changed page, and an

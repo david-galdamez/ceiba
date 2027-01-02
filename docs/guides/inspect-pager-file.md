@@ -56,21 +56,23 @@ xxd -s 0x200 -l 512 target/pager-demo.db          # one page
 
 The checksum is a CRC32 (IEEE) of bytes `[4, page_size)`: everything in the page
 **except** the checksum field itself. The pager stamps it on every write and
-checks it on every read. For page 0 below, the bytes `11 ea 85 88` are the
-little-endian u32 `0x8885ea11`, and the CRC32 of the other 508 bytes of page 0
+checks it on every read. For page 0 below, the bytes `32 aa 1d 6b` are the
+little-endian u32 `0x6b1daa32`, and the CRC32 of the other 508 bytes of page 0
 is exactly that value. (The checksum of every page changes whenever its page LSN changes, because the
 LSN is inside the checksummed bytes.)
 
 ## Page 0: the file header (offset `0x000`)
 
-The file header layout is format version 2. It adds `catalog_root` at offset 44
-and moves the reserved bytes to offset 48. See
-[ADR 0005](../decisions/0005-btree-node-format.md) (section "File header, format
-version 2").
+The file header layout is format version 3. Version 2 added `catalog_root` at
+offset 44 and moved the reserved bytes to offset 48 (see
+[ADR 0005](../decisions/0005-btree-node-format.md), section "File header, format
+version 2"). Version 3 uses the reserved `u16` at offset 26 for the `flags`: bit
+0 is `WAL_REQUIRED`, set on a database whose WAL must exist (see
+[ADR 0023](../decisions/0023-file-header-v3.md)).
 
 ```
-00000000: 11ea 8588 0100 0000 e810 0000 0000 0000  ................
-00000010: 4345 4942 4144 4200 0200 0000 0002 0000  CEIBADB.........
+00000000: 32aa 1d6b 0100 0000 e810 0000 0000 0000  2..k............
+00000010: 4345 4942 4144 4200 0300 0100 0002 0000  CEIBADB.........
 00000020: 0500 0000 0400 0000 0200 0000 0000 0000  ................
 00000030: 0000 0000 0000 0000 0000 0000 0000 0000  ................
 *
@@ -78,13 +80,13 @@ version 2").
 
 | Bytes (hex)               | Offset | Field |
 |---------------------------|--------|-------|
-| `11 ea 85 88`             | 0      | checksum = `0x8885ea11` |
+| `32 aa 1d 6b`             | 0      | checksum = `0x6b1daa32` |
 | `01`                      | 4      | page type 1 = file header |
 | `00 00 00`                | 5      | reserved |
 | `e8 10 00 00 00 00 00 00` | 8      | page LSN = `0x10e8` = 4328 (the last operation that wrote page 0, `free_page(4)`) |
 | `43 45 49 42 41 44 42 00` | 16     | magic `CEIBADB\0` |
-| `02 00`                   | 24     | format version = 2 |
-| `00 00`                   | 26     | reserved |
+| `03 00`                   | 24     | format version = 3 |
+| `01 00`                   | 26     | flags = 1: bit 0 `WAL_REQUIRED` (ADR 0023) |
 | `00 02 00 00`             | 28     | page size = `0x200` = 512 |
 | `05 00 00 00`             | 32     | page count = 5 (including page 0) |
 | `04 00 00 00`             | 36     | free list head = page 4 |
@@ -286,7 +288,7 @@ rm -f target/wal-demo.db target/wal-demo.db-wal
 $ create-model users
 OK
 $ insert users {"a": 1}
-01a23350-cc33-7acb-b9d0-e512fcdc9e2e
+01a2d3b9-a038-72ed-a70d-09e2a5c2e486
 ```
 
 The UUID you see will differ. Terminal 2, while the REPL is still running:
@@ -302,10 +304,10 @@ xxd -s 12356 -l 32 target/wal-demo.db-wal
 -rw-r--r-- 1 ... 16480 ... target/wal-demo.db-wal
 00000000: 4345 4942 4157 414c 0100 0000 0010 0000  CEIBAWAL........
 00000010: 4020 0000 0000 0000 0000 0000 66be 9443  @ ..........f..C
-00000020: 199d 4be5 2430 0000 6020 0000 0000 0000  ..K.$0..` ......
-00000030: 0100 0000 0300 0000 0000 0000 b9cb 118a  ................
-00003044: b2a9 70b5 1c10 0000 8450 0000 0000 0000  ..p......P......
-00003054: 0100 0000 0100 0000 0200 0000 e8ee c54b  ...............K
+00000020: dc2f eca8 2430 0000 6020 0000 0000 0000  ./..$0..` ......
+00000030: 0100 0000 0300 0000 0000 0000 e7f4 7a0b  ..............z.
+00003044: b7fa c177 1c10 0000 8450 0000 0000 0000  ...w.....P......
+00003054: 0100 0000 0100 0000 0200 0000 84d1 3c66  ..............<f
 ```
 
 The page size at offset 12 is `00 10 00 00` = 4096. `base_lsn` is
@@ -328,12 +330,18 @@ page 2, the leaf of the `users` tree. Its `lsn` is `0x5084` = 20612 = 8256 +
 12356. That is the `insert`: one page changed, and it is the model's page, not
 page 1.
 
-The database file is not forced to follow (no-force). While the REPL runs,
-page 2 of `target/wal-demo.db` is still all zeros, and the catalog page still
-has the LSN of the bootstrap record:
+The database file is not forced to follow (no-force). While the REPL runs, the
+file still has only pages 0 and 1, so page 2 is not in it yet (`ls` shows 8192
+bytes). The catalog page still has the LSN of the bootstrap record, 32:
 
 ```bash
-xxd -s 0x2000 -l 16 target/wal-demo.db      # page 2: still zeros
+ls -l target/wal-demo.db
+xxd -s 0x1000 -l 16 target/wal-demo.db      # page 1: LSN still 32
+```
+
+```
+-rw-r--r-- 1 ... 8192 ... target/wal-demo.db
+00001000: cde9 c9a1 0400 0000 2000 0000 0000 0000  ........ .......
 ```
 
 Both operations are only in the WAL and in the buffer pool as dirty frames. If
@@ -376,7 +384,7 @@ bytes), insert one more document:
 
 ```
 $ insert users {"b": 2}
-01a23350-d3fc-78ce-88e4-a1922bb1af19
+01a2d3b9-afd2-7163-a4ee-76377c9787a1
 ```
 
 The WAL is now 4156 bytes: 32 + one record of 4124 (one page image, page 2).
@@ -400,8 +408,8 @@ Start the REPL again and list the model:
 $ ./target/debug/ceiba-repl target/wal-demo.db
 recovered 1 operation (1 page) from target/wal-demo.db-wal
 $ scan users
-01a23350-cc33-7acb-b9d0-e512fcdc9e2e : {"_id":{"$uuid":"01a23350-cc33-7acb-b9d0-e512fcdc9e2e"},"a":1}
-01a23350-d3fc-78ce-88e4-a1922bb1af19 : {"_id":{"$uuid":"01a23350-d3fc-78ce-88e4-a1922bb1af19"},"b":2}
+01a2d3b9-a038-72ed-a70d-09e2a5c2e486 : {"_id":{"$uuid":"01a2d3b9-a038-72ed-a70d-09e2a5c2e486"},"a":1}
+01a2d3b9-afd2-7163-a4ee-76377c9787a1 : {"_id":{"$uuid":"01a2d3b9-afd2-7163-a4ee-76377c9787a1"},"b":2}
 ```
 
 Recovery found one valid record, wrote its page into the database file, and

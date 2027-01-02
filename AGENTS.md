@@ -186,9 +186,9 @@ an accepted decision without the owner.
 
 | Area                                      | ADRs                         |
 |-------------------------------------------|------------------------------|
-| Page size, file format, free list         | 0001, 0003, 0004             |
+| Page size, file format, free list         | 0001, 0003, 0004, 0023       |
 | B+Tree nodes, overflow pages              | 0005                         |
-| WAL, recovery, checkpoints                | 0006, 0015, 0019             |
+| WAL, recovery, checkpoints                | 0006, 0015, 0019, 0023       |
 | Buffer pool                               | 0007 (amendment 2), 0019     |
 | Document format, `_id`, JSON input        | 0008, 0009                   |
 | Catalog, models, validation               | 0010, 0011                   |
@@ -197,7 +197,7 @@ an accepted decision without the owner.
 | Transactions, locking, MVCC readers       | 0015, 0019                   |
 | Server, client, wire protocol (v1 frozen) | 0017, 0018, 0019             |
 | Project and binary names                  | 0020                         |
-| Platforms: files, durability, randomness  | 0021, 0022                   |
+| Platforms: files, durability, randomness  | 0021, 0022, 0023             |
 
 Not covered by an ADR:
 
@@ -214,10 +214,11 @@ Not covered by an ADR:
 ## 10. Open decisions
 
 - Concurrency control, what remains: cross-process readers (a `-shm` style
-  wal-index, ADR 0019 option A), file header v3 with a checkpoint marker (ADR
-  0019, Q12), and multiple writers. Writes still use one database-level exclusive
-  lock (ADR 0015, ADR 0017).
+  wal-index, ADR 0019 option A), and multiple writers. Writes still use one
+  database-level exclusive lock (ADR 0015, ADR 0017).
 - License.
-- File header v3 also closes the Windows gap of a lost WAL name after a power
-  cut (ADR 0021). Until then, durability after a power cut on Windows is not
-  proven.
+- Durability after a power cut on Windows is not proven (ADR 0021, ADR 0023).
+  A lost WAL name is reported when the database is opened, not repaired.
+- An old WAL next to a newer database file is not detected. The header does
+  not store the LSN of the last checkpoint (ADR 0019, Q12). This is studied
+  again with backups in Phase 15.
