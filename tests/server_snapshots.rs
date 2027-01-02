@@ -395,6 +395,29 @@ fn a_stream_paused_past_the_snapshot_age_gets_snapshot_too_old() -> anyhow::Resu
 }
 
 #[test]
+fn a_read_only_transaction_stream_that_expires_midway_says_lost() -> anyhow::Result<()> {
+    let age = Duration::from_secs(1);
+    let server = TestServer::start(|c| c.max_snapshot_age = age)?;
+    big_model(&server)?;
+    let filter = json_doc("{}")?;
+    let mut a = server.wire()?;
+    a.send(1, &Request::BeginRead)?;
+    ensure!(matches!(a.recv()?.response()?, Response::Ok));
+    a.send(
+        2,
+        &Request::Find(find_every_document(&DocumentRef::parse(&filter)?)),
+    )?;
+    // The stream started inside the age, so its own batch check ends it.
+    ensure!(matches!(a.recv()?.response()?, Response::Batch { .. }));
+
+    std::thread::sleep(age + Duration::from_millis(500));
+    let (code, retryable, state) = drain_to_error(&mut a)?;
+    ensure!(code == Some(ErrorCode::SnapshotTooOld), "{code:?}");
+    ensure!(retryable && state == TxnState::Lost, "{state:?}");
+    Ok(())
+}
+
+#[test]
 fn a_point_read_older_than_the_age_gets_snapshot_too_old() -> anyhow::Result<()> {
     // A zero age is over before any read can finish.
     let server = TestServer::start(|c| c.max_snapshot_age = Duration::ZERO)?;
