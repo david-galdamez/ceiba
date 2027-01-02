@@ -63,8 +63,10 @@ Server
 
 JSON input numbers become `int64` when they fit, else `float64`. The extended
 forms (`$uuid`, `$binary`, `$date`, `$float`) are written on output. Queries and
-the REPL `insert` and `replace` also read them, so `scan` and `query` output can
-be inserted again. Catalog schemas are read as plain JSON.
+the REPL `insert` and `replace` also read them. To insert a line of `scan`
+output again, copy only the document after ` : ` and remove its `_id` first:
+`insert` and `replace` set `_id` themselves, so an `_id` in the input gives
+`Duplicate key`. Catalog schemas are read as plain JSON.
 
 ### Queries
 
@@ -95,8 +97,8 @@ to write:
 ```
 
 Aggregations are available through `aggregate` (see
-[Aggregation](#aggregation)). `$regex` and `$elemMatch` are planned after
-Phase 10.
+[Aggregation](#aggregation)). `$regex` and `$elemMatch` are not supported, and
+no roadmap phase plans them.
 
 ### Updates
 
@@ -179,9 +181,10 @@ which commits on `Ok` and aborts on `Err`.
 - **Failed statements.** A statement that fails after it has written a page
   dooms the transaction. Later reads, writes and `commit` return
   `TransactionAborted`, and `commit` closes the transaction as an abort. A
-  statement that fails before any write (a validation error, `NotFound`) leaves
-  the transaction usable. There are no savepoints, so the caller aborts and
-  retries.
+  statement that fails before any write (a validation error, for example) leaves
+  the transaction usable. A `replace` of a missing document dooms it when the
+  model has no index, because the write comes before the check. There are no
+  savepoints, so the caller aborts and retries.
 - **Limits.** `checkpoint`, `sync` and `set_pool_capacity` are refused while a
   transaction is open. The transaction lives in memory until commit, and one
   commit record is limited to about 4 GiB.
@@ -226,12 +229,11 @@ all tests on Linux and macOS on every push, and on Windows on pull requests to
                                                      └──────────────────────────┘
 ```
 
-Today the pager, the B+Tree, the WAL and the buffer pool exist. The buffer pool
-is a CLOCK page cache with 1024 frames by default. Its frames are always clean,
-so evicting one never writes. Committed pages live in the WAL and reach the
-database file only at a checkpoint or during recovery. The pages an operation
-changes stay in memory until its WAL record is durable (ADR 0006, ADR 0007,
-ADR 0019).
+The buffer pool is a CLOCK page cache with 1024 frames by default. Its frames
+are always clean, so evicting one never writes. Committed pages live in the WAL
+and reach the database file only at a checkpoint or during recovery. The pages
+an operation changes stay in memory until its WAL record is durable (ADR 0006,
+ADR 0007, ADR 0019).
 
 The server is split into four layers in the library. `protocol` holds the frame
 and body codecs, the requests, the replies and the error codes, with no I/O.
@@ -378,15 +380,16 @@ apply an update (see [Updates](#updates)) and print `matched=N modified=M`.
 `delete-many <model> <filter>` prints `deleted=N`. The filter is required, so
 type `{}` to delete every document.
 
-Each change (`create-model`, `drop-model`, `insert`, `replace`, `delete`,
-`update-many`, `update-one` and `delete-many`) is one atomic operation: when the REPL shows its result, the change is durable in
-the WAL. `checkpoint` writes the logged operations into the
-database file and empties the WAL; it prints `OK wal_bytes=X->Y`. A clean `exit`
-checkpoints too. If the REPL is killed, the next start replays the WAL and
-prints `recovered N operations (M pages) from <path>-wal`. Keep the `-wal` file
-next to its database: deleting it loses the operations not yet checkpointed. A
-database without its `-wal` is refused, so copy both files together. The REPL
-also refuses a `-wal` file whose database is missing.
+Outside a transaction, each change (`create-model`, `drop-model`,
+`create-index`, `drop-index`, `insert`, `replace`, `delete`, `update-many`,
+`update-one` and `delete-many`) is one atomic operation: when the REPL shows its
+result, the change is durable in the WAL. `checkpoint` writes the logged operations into the database file and
+empties the WAL; it prints `OK wal_bytes=X->Y`. A clean `exit` checkpoints too.
+If the REPL is killed, the next start replays the WAL and prints
+`recovered N operations (M pages) from <path>-wal`. Keep the `-wal` file next to
+its database: deleting it loses the operations not yet checkpointed. A database
+without its `-wal` is refused, so copy both files together. The REPL also
+refuses a `-wal` file whose database is missing.
 
 `--recreate-wal` opens a database whose `-wal` was lost. It makes an empty WAL,
 then opens the database. The commits that were only in the lost WAL are gone.
@@ -449,15 +452,17 @@ the default is `info`, for example
 `RUST_LOG=debug cargo run --bin ceiba-server -- ...`. `ceiba-client` logs nothing.
 
 **Transactions over the wire.** `begin` keeps the database lock for the
-connection until `commit` or `abort`, so other connections wait for it, for up to
-5 s. A transaction with no request for 30 s is aborted. Disconnecting aborts it
-too.
+connection until `commit` or `abort`. While it is held, writes, DDL, `begin` and
+`checkpoint` from other connections wait for it, for up to 5 s, and then get a
+lock timeout. Reads do not wait: they run on a snapshot and see the last commit.
+A transaction with no request for 30 s is aborted. Disconnecting aborts it too.
 
 **Snapshot reads.** Reads run on a snapshot and take no database lock, so a
 read does not wait for a write. A snapshot older than 60 s gets `SnapshotTooOld`
 (retryable). `ceiba-client` has `begin-read`, which keeps one snapshot across
-requests until `commit` or `abort`. A checkpoint reports busy while a reader
-holds an old snapshot.
+requests until `commit` or `abort`. While a reader holds a snapshot older than
+the last commit, an explicit checkpoint reports busy and the automatic ones are
+skipped.
 
 **Stopping.** Ctrl-C stops the server, and so does SIGTERM on unix. The server
 stops accepting, gives each connection 10 s to finish its request, aborts the

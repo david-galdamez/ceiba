@@ -1,7 +1,8 @@
 # Phase 14: documentation
 
-Status: in progress. Step 0 is done. Steps 1 to 14 are pending. Steps 0 to 8
-go in the first pull request to `develop`. Steps 9 to 14 go in the second.
+Status: in progress. Steps 0 and 1 are done. Steps 2 to 14 are pending.
+Steps 0 to 8 go in the first pull request to `develop`. Steps 9 to 14 go in the
+second.
 
 Goal: a user can run and query Ceiba without reading an ADR. A learner can
 follow one write and one read through every layer, then open the right source
@@ -175,7 +176,7 @@ It is not committed.
 | Step | Change | Verified by | Role | Status |
 |------|--------|-------------|------|--------|
 | 0 | This file. The README row 14 links to it. | Review | Haiku | Done |
-| 1 | Fix findings 1 to 9 in place. Add a dated correction to ADR 0009. | Each fix cites the code in the review guide | Haiku; Sonnet checks | Pending |
+| 1 | Fix findings 1 to 9 in place. Add a dated correction to ADR 0009. | Each fix cites the code in the review guide | Haiku; Sonnet checks | Done |
 | 2 | Fix finding 10 and the 24 rustdoc problems. Add `cargo doc` to CI. | `cargo doc` with warnings denied is clean. The CI time is noted. | Sonnet | Pending |
 | 3 | `tests/docs.rs`: the link test and the transcript runner. Error code and opcode checks. | Break one link and one transcript output by hand. Both must fail. | Sonnet | Pending |
 | 4 | `docs/guides/getting-started.md` | Transcript test | Haiku | Pending |
