@@ -210,6 +210,13 @@ fn rejected_requests_leave_no_trace() -> anyhow::Result<()> {
         db.create_index("users", "1bad", &["city"], false),
         Err(CatalogError::InvalidName(_))
     ));
+    ensure!(
+        db.create_index("users", "1bad", &["city"], false)
+            .err()
+            .map(|e| e.to_string())
+            .as_deref()
+            == Some("Invalid name: name must start with an ASCII letter")
+    );
     ensure!(matches!(
         db.drop_index("users", "nope"),
         Err(CatalogError::IndexNotFound)

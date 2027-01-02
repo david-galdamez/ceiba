@@ -4,8 +4,8 @@
 /// Errors from the catalog and its models.
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogError {
-    /// A model name breaks the naming rules. The text says which rule.
-    #[error("Invalid model name: {0}")]
+    /// A model or index name breaks the naming rules. The text says which rule.
+    #[error("Invalid name: {0}")]
     InvalidName(&'static str),
     /// A validation schema breaks the rules of ADR 0011. `path` is the
     /// location in the schema (`properties.a.items.type`, empty for the root

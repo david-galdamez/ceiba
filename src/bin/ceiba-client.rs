@@ -5,13 +5,16 @@
 //! methods of [`Client`] send them. The `_id` of an insert is generated here
 //! (UUID v7), as the REPL does.
 //!
-//! Output matches the REPL line for line, with four differences:
+//! Output matches the REPL line for line, with five differences:
 //!
 //! - `begin-read` (a read-only transaction over one snapshot, ADR 0019) exists
 //!   only here. The REPL has no snapshot commands.
 //! - An error that comes from the server prints as `Server error: <message>`.
 //!   The REPL prefixes by the layer that failed (`Catalog error: `,
 //!   `Query error: `, ...); the wire carries only the message.
+//! - The server answers some transaction-state errors itself, so the wording
+//!   differs from the REPL (for example `no transaction is open` where the
+//!   REPL says `No transaction in progress`, ADR 0017).
 //! - The hint line that tells to run `abort` follows a `TransactionAborted`
 //!   error, as in the REPL (also after a `commit` that closed the doomed
 //!   transaction), not every error of a doomed transaction.
