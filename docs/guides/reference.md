@@ -384,7 +384,7 @@ Prints the buffer pool counters since the database was opened:
 `OK hits=N misses=N evictions=N write_backs=N`. Runs inside a transaction too.
 
 **Transactions.** A transaction groups commands until `commit` or `abort`. The
-rules are in [Transactions](../../README.md#transactions). After `begin`,
+rules are in [Transactions](operations.md#transactions). After `begin`,
 `checkpoint`, `begin` and `begin-read` are refused. Every other command runs,
 including `create-model`, `drop-model`, `create-index` and `drop-index`, and
 their changes wait for `commit`.
@@ -482,9 +482,9 @@ ceiba-server [OPTIONS]
 | Option | Default | Meaning |
 |--------|---------|---------|
 | `--db <path>` | `ceiba.db` | Database file. Created when it does not exist. |
-| `--listen <addr>` | `127.0.0.1:7878` | Address to listen on. There is no authentication or TLS; see [the README](../../README.md#server-and-client). |
+| `--listen <addr>` | `127.0.0.1:7878` | Address to listen on. There is no authentication or TLS; see [the operations guide](operations.md#warning). |
 | `--max-connections <n>` | `128` | Connections served at once. One more gets `TooManyConnections`. |
-| `--recreate-wal` | off | Makes a new empty WAL for a database that lost it, then starts. Fails if the WAL exists. See [the README](../../README.md#files-and-recovery). |
+| `--recreate-wal` | off | Makes a new empty WAL for a database that lost it, then starts. Fails if the WAL exists. See [the operations guide](operations.md#when-the-wal-is-lost). |
 | `-h, --help` | | Prints the help and exits. |
 | `-V, --version` | | Prints the version and exits. |
 
@@ -522,7 +522,7 @@ ceiba-repl [OPTIONS] [path]
 | Option | Default | Meaning |
 |--------|---------|---------|
 | `[path]` | `repl.db` | Database file. Created when it does not exist. The REPL opens it directly, with no server. |
-| `--recreate-wal` | off | Makes a new empty WAL for a database that lost it, then starts. Fails if the WAL exists. See [the README](../../README.md#files-and-recovery). |
+| `--recreate-wal` | off | Makes a new empty WAL for a database that lost it, then starts. Fails if the WAL exists. See [the operations guide](operations.md#when-the-wal-is-lost). |
 | `-h, --help` | | Prints the help and exits. |
 | `-V, --version` | | Prints the version and exits. |
 
@@ -530,7 +530,7 @@ The REPL is a test tool. The database file holds a catalog at page 1 that maps
 model names to their trees. A file written before Phase 6 has no catalog and
 cannot be opened: the REPL stops with `Catalog error: File written before
 Phase 6: start a new file` on stderr. To use a database over the network, see
-[Server and client](../../README.md#server-and-client).
+[Starting and stopping the server](operations.md#starting-and-stopping-the-server).
 
 ## Limits
 

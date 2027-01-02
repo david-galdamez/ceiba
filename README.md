@@ -53,64 +53,13 @@ Every command, option and limit is listed in the
 
 ### Transactions
 
-A transaction groups reads, writes and DDL (`create-model`, `drop-model`,
-`create-index`, `drop-index`) into one unit. Either all of it is committed, or
-none of it is, even after a crash. In the REPL:
-
-```
-$ begin
-OK
-$ insert users {"name":"Ada","age":36}
-<uuid>
-$ create-index users by_age '["age"]'
-OK
-$ commit
-OK
-```
-
-`abort` drops every change of the open transaction. The Rust API has
-`Database::{begin, commit, abort, in_transaction}` and `transaction(closure)`,
-which commits on `Ok` and aborts on `Err`.
-
-- **Isolation.** Write transactions are serializable by serial execution: one
-  writer runs at a time, under a database-level exclusive lock. Reads run on
-  snapshots (ADR 0019), so a read does not wait for a write, and it sees the
-  database as of its start. Snapshot isolation is used for reads only. There is
-  still one writer.
-- **Commit.** A commit writes one WAL record with every page the transaction
-  changed. Nothing reaches the database file before the commit (no-steal), and
-  `begin` and `abort` write nothing.
-- **Failed statements.** A statement that fails after it has written a page
-  dooms the transaction. Later reads, writes and `commit` return
-  `TransactionAborted`, and `commit` closes the transaction as an abort. A
-  statement that fails before any write (a validation error, for example) leaves
-  the transaction usable. A `replace` of a missing document dooms it when the
-  model has no index, because the write comes before the check. There are no
-  savepoints, so the caller aborts and retries.
-- **Limits.** `checkpoint`, `sync` and `set_pool_capacity` are refused while a
-  transaction is open. The transaction lives in memory until commit, and one
-  commit record is limited to about 4 GiB.
-- **Exit.** If the REPL exits or reaches end of input with a transaction open,
-  it prints `transaction aborted`. Dropping a database aborts an open
-  transaction before its checkpoint.
-- **File lock.** The database file is locked while it is open. A second process
-  that opens the same file gets an error that says it is in use. The lock is
-  advisory on unix and mandatory on Windows.
-
-## Platforms
-
-Ceiba runs on Linux, macOS and Windows. CI runs the format check, clippy and
-all tests on Linux and macOS on every push, and on Windows on pull requests to
-`main` (ADR 0021, ADR 0022).
-
-- **Durability on Windows.** Durability after a power cut is not proven on
-  Windows. Ceiba does not fsync the directory there, so a power cut can still
-  lose the name of a new WAL file (ADR 0021). Ceiba reports that loss when it
-  opens the database, and does not lose the commits silently (ADR 0023). No
-  power-cut tests run on real or virtual hardware.
-- **Other programs on Windows.** The lock on the database file is mandatory
-  there. Other programs, backup tools included, cannot read the database file
-  while it is open.
+A transaction groups reads, writes and DDL into one unit: either all of it is
+committed, or none of it, even after a crash. `begin` starts one, and `commit`
+or `abort` ends it. The Rust API has `Database::{begin, commit, abort,
+in_transaction}` and `transaction(closure)`, which commits on `Ok` and aborts on
+`Err`. `sync` and `set_pool_capacity` are refused while a transaction is open.
+Isolation, failed statements, the lock and the limits are in the
+[operations guide](docs/guides/operations.md#transactions).
 
 ## Architecture
 
@@ -190,31 +139,8 @@ option and limit:
 - [Data and queries](docs/guides/data-and-queries.md): document types, filters,
   updates, validation, indexes and aggregation.
 - [Reference](docs/guides/reference.md): every command, option and limit.
-
-### Files and recovery
-
-Data is stored in a database file (`repl.db` by default, or the path given as
-argument) plus its write-ahead log `<path>-wal`, and persists between runs.
-
-Outside a transaction, each change (`create-model`, `drop-model`,
-`create-index`, `drop-index`, `insert`, `replace`, `delete`, `update-many`,
-`update-one` and `delete-many`) is one atomic operation: when the REPL shows its
-result, the change is durable in the WAL. `checkpoint` writes the logged
-operations into the database file and empties the WAL; it prints
-`OK wal_bytes=X->Y`. A clean `exit` checkpoints too. If the REPL is killed, the
-next start replays the WAL and prints
-`recovered N operations (M pages) from <path>-wal`. Keep the `-wal` file next to
-its database: deleting it loses the operations not yet checkpointed. A database
-without its `-wal` is refused, so copy both files together. The REPL also
-refuses a `-wal` file whose database is missing.
-
-`--recreate-wal` opens a database whose `-wal` was lost. It makes an empty WAL,
-then opens the database. The commits that were only in the lost WAL are gone.
-It fails if the WAL exists or if the database does not exist. Run `verify`
-after it. It can also refuse: if the WAL was lost in the middle of a checkpoint
-and page 0 is damaged or does not match the file length, the database cannot be
-opened with Ceiba's tools. If `--recreate-wal` itself is interrupted, it can
-leave an incomplete `-wal`. Delete that file before you try again.
+- [Operations](docs/guides/operations.md): the two files, durability,
+  checkpoints, transactions, timeouts, the server, and a lost WAL.
 
 ### Inspect a database file
 
@@ -236,8 +162,8 @@ file, its records, and what `checkpoint` and a `kill -9` do to it.
 ## Server and client
 
 `ceiba-server` serves one database file over TCP. `ceiba-client` is an
-interactive client that takes the same commands as the REPL and prints nearly
-the same output. The few differences are listed in the
+interactive client. It takes the same commands as the REPL and prints nearly the
+same output. The few differences are listed in the
 [reference](docs/guides/reference.md#ceiba-client).
 
 ```bash
@@ -245,43 +171,14 @@ cargo run --bin ceiba-server -- --db ./app.db --listen 127.0.0.1:7878
 cargo run --bin ceiba-client -- --connect 127.0.0.1:7878
 ```
 
-The options of both programs are in the
-[reference](docs/guides/reference.md#ceiba-server). `--recreate-wal` works as in
-the REPL: see [Files and recovery](#files-and-recovery).
-
 **Security.** There is no authentication and no TLS. Anyone who can reach the
 port can read, write and drop data. The server listens on `127.0.0.1` by
-default, and it logs a warning when it is told to listen on another address. Do
-not bind it to a network you do not trust.
+default. Do not bind it to a network you do not trust.
 
-**Logging.** `ceiba-server` logs with `tracing`. `RUST_LOG` sets the level, and
-the default is `info`, for example
-`RUST_LOG=debug cargo run --bin ceiba-server -- ...`. `ceiba-client` logs nothing.
-
-**Transactions over the wire.** `begin` keeps the database lock for the
-connection until `commit` or `abort`. While it is held, writes, DDL, `begin` and
-`checkpoint` from other connections wait for it, for up to 5 s, and then get a
-lock timeout. Reads do not wait: they run on a snapshot and see the last commit.
-A transaction with no request for 30 s is aborted. Disconnecting aborts it too.
-
-**Snapshot reads.** Reads run on a snapshot and take no database lock, so a
-read does not wait for a write. A snapshot older than 60 s gets `SnapshotTooOld`
-(retryable). `ceiba-client` has `begin-read`, which keeps one snapshot across
-requests until `commit` or `abort`. While a reader holds a snapshot older than
-the last commit, an explicit checkpoint reports busy and the automatic ones are
-skipped.
-
-**Stopping.** Ctrl-C stops the server, and so does SIGTERM on unix. The server
-stops accepting, gives each connection 10 s to finish its request, aborts the
-transactions that are still open, and checkpoints the WAL before it exits. If a
-reader still holds a snapshot after 5 s, the checkpoint is skipped. The WAL keeps
-the data, and the next start recovers it.
-
-On Windows, Ctrl-Break, closing the console and system shutdown stop the server
-too. After the last two, Windows ends the process within a few seconds, even if
-the shutdown is not done. The next start recovers the WAL.
-
-A client for another language can follow the
+The options are in the [reference](docs/guides/reference.md#ceiba-server). The
+[operations guide](docs/guides/operations.md) covers the files, transactions,
+timeouts, logging, stopping the server, and recovery with `--recreate-wal`. A
+client for another language can follow the
 [wire protocol guide](docs/guides/wire-protocol.md).
 
 ## Development
