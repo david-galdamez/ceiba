@@ -273,6 +273,9 @@ implementations (for example an LSM-Tree) can be tried later.
 Requirements: [rustup](https://rustup.rs). The `rust-toolchain.toml` file pins
 the Rust version. rustup installs it on first use.
 
+For a ten-minute tour with one model, read the
+[getting started guide](docs/guides/getting-started.md).
+
 ```bash
 cargo build
 cargo run --bin ceiba-repl -- [path] [--recreate-wal]   # starts the test REPL (default file: repl.db)
