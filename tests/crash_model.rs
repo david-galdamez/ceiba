@@ -37,6 +37,11 @@
 //! - leaves, after the pager is dropped, a database file byte-equal to `D_R`
 //!   (the epoch base with the images of records `1..=R` written over it).
 //!
+//! The crashed database file alone, without its WAL, does not open (ADR 0023):
+//! `Pager::open` fails with `MissingWal`, creates no WAL and leaves the bytes
+//! unchanged. A page 0 torn inside its header fields fails as a corrupted page
+//! 0 instead, since the flag cannot be read.
+//!
 //! # Reachable states
 //!
 //! An epoch runs from one checkpoint to the next. A commit appends the record
@@ -95,6 +100,8 @@ mod db;
 mod image;
 #[path = "support/lookup.rs"]
 mod lookup;
+#[path = "support/lost_wal.rs"]
+mod lost_wal;
 #[path = "support/pages.rs"]
 mod pages;
 
@@ -112,6 +119,7 @@ use ceiba::storage::wal::recovery::RecoveryReport;
 use db::{PAGE_SIZE, new_pager, temp_db};
 use image::image;
 use lookup::{ensure_missing, ensure_value, get};
+use lost_wal::ensure_refused_alone;
 use pages::{overlay, page_at, torn};
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -953,6 +961,8 @@ fn check_crash(dir: &Path, acts: &[Act], view: &View<'_>, spec: &Spec) -> Result
         records: u64::try_from(r)?,
         pages: images,
     };
+
+    ensure_refused_alone(&dir.join("alone.db"), &db_bytes)?;
 
     let path = dir.join("r.db");
     fs::write(&path, &db_bytes)?;

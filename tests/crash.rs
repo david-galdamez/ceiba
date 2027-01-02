@@ -32,6 +32,15 @@
 //! | S8    | crash in the middle of the recovery replay                | state `n`                      |
 //! | S9    | torn WAL header: out of scope (assumed atomic)            | see `tests/wal_recovery.rs`    |
 //! | S10   | crash in `Pager::create`, WAL shorter than 32 bytes       | known limit (roadmap)          |
+//! | S11   | crash in `create`: page 0 without `WAL_REQUIRED`, no WAL  | empty database, flag set       |
+//! | S12   | crash in `create`: page 0 without the flag, empty WAL     | empty database, flag set       |
+//! | S13   | `create` finished: page 0 with the flag, empty WAL        | empty database, unchanged      |
+//! | S14   | WAL lost after `create`: `Dk` or a partial backfill alone | refused, see below             |
+//!
+//! S14 (ADR 0023): `open` fails, and creates and changes nothing. After
+//! `recreate_wal`, `Dk` opens as state `k`. A partial backfill (the database of
+//! S3 or S4) can hold a mix of old and new pages, so `recreate_wal` may refuse
+//! it, and its contents are not checked when it does not.
 //!
 //! Also: a corrupt record drops itself and every later one, a database written
 //! after recovering a torn tail survives a second crash, and a page torn
@@ -48,6 +57,8 @@ mod db;
 mod image;
 #[path = "support/lookup.rs"]
 mod lookup;
+#[path = "support/lost_wal.rs"]
+mod lost_wal;
 #[path = "support/pages.rs"]
 mod pages;
 #[path = "support/shape.rs"]
@@ -64,7 +75,8 @@ use ceiba::storage::btree::overflow::overflow_capacity;
 use ceiba::storage::btree::{BTree, verify_file};
 use ceiba::storage::pager::disk::Pager;
 use ceiba::storage::pager::error::{PageError, PagerError};
-use ceiba::storage::pager::page::verify_checksum;
+use ceiba::storage::pager::file_header::FileHeader;
+use ceiba::storage::pager::page::{stamp_checksum, verify_checksum};
 use ceiba::storage::pager::types::PageId;
 use ceiba::storage::wal::error::WalError;
 use ceiba::storage::wal::format::{LogReader, WalHeader};
@@ -73,6 +85,7 @@ use ceiba::storage::wal::recovery::RecoveryReport;
 use db::{PAGE_SIZE, new_pager, page_size, temp_db};
 use image::image;
 use lookup::{ensure_missing, ensure_value, get};
+use lost_wal::ensure_refused_alone;
 use pages::{overlay, page_at, torn};
 use shape::{height, numbered_entries};
 
@@ -353,8 +366,13 @@ impl Fixture {
         let path = dir.join("r.db");
         fs::write(&path, db_bytes)?;
         fs::write(wal_path(&path), wal_bytes)?;
+        self.check_open(&path, state, report)
+    }
+
+    /// `check` for the files already at `path`.
+    fn check_open(&self, path: &Path, state: usize, report: RecoveryReport) -> Result<()> {
         {
-            let pager = Pager::open(&path).context("open failed")?;
+            let pager = Pager::open(path).context("open failed")?;
             ensure!(
                 pager.recovery_report() == report,
                 "report {:?}, expected {report:?}",
@@ -365,12 +383,12 @@ impl Fixture {
             ensure!(pager.free_page_count() == expect.free_pages, "free count");
             self.check_contents(&pager, state, &[])?;
             ensure!(
-                fs::metadata(wal_path(&path))?.len() == u64::try_from(WAL_HEADER)?,
+                fs::metadata(wal_path(path))?.len() == u64::try_from(WAL_HEADER)?,
                 "the WAL was not reset"
             );
         }
         ensure!(
-            fs::read(&path)? == self.db(state)?,
+            fs::read(path)? == self.db(state)?,
             "database bytes differ from state {state}"
         );
         Ok(())
@@ -817,4 +835,239 @@ fn torn_page_outside_the_wal_is_detected() -> Result<()> {
         })) => Ok(()),
         other => Err(anyhow!("expected a checksum error, got {other:?}")),
     }
+}
+
+/// Page 0 of a new database, as `create` writes it before and after the WAL.
+fn new_page_zero(wal_required: bool) -> Result<Vec<u8>> {
+    let mut header = FileHeader::new(page_size()?);
+    header.wal_required = wal_required;
+    let mut page = vec![0u8; PAGE_SIZE];
+    header.encode(&mut page)?;
+    stamp_checksum(&mut page)?;
+    Ok(page)
+}
+
+/// A WAL without records.
+fn empty_wal() -> Result<Vec<u8>> {
+    let mut wal = vec![0u8; WAL_HEADER];
+    WalHeader {
+        page_size: page_size()?,
+        base_lsn: 0,
+    }
+    .encode(wal.get_mut(..WAL_HEADER).context("header")?)?;
+    Ok(wal)
+}
+
+/// Whether the `flags` field (offset 26) of this page 0 is `WAL_REQUIRED`.
+fn flagged(page: &[u8]) -> bool {
+    page.get(26..28) == Some(&[1, 0])
+}
+
+/// Checks the flag and the checksum of page 0 in the closed database at `path`.
+fn ensure_flag_on_disk(path: &Path) -> Result<()> {
+    let db = fs::read(path)?;
+    let page = db.get(..PAGE_SIZE).context("short file")?;
+    ensure!(flagged(page), "the flag is not on disk");
+    verify_checksum(page)?;
+    Ok(())
+}
+
+/// Allocates a page, fills it with `byte` and returns its id.
+fn put_page(pager: &mut Pager, byte: u8) -> Result<PageId> {
+    let id = pager.allocate_page()?;
+    pager.write_page(id, &mut vec![byte; PAGE_SIZE])?;
+    Ok(id)
+}
+
+#[test]
+fn every_crash_state_of_create_opens_and_gets_the_flag() -> Result<()> {
+    let states = [
+        ("S11", false, None),
+        ("S12", false, Some(empty_wal()?)),
+        ("S13", true, Some(empty_wal()?)),
+    ];
+    for (name, wal_required, wal) in states {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("c.db");
+        let db = new_page_zero(wal_required)?;
+        fs::write(&path, &db)?;
+        if let Some(wal) = &wal {
+            fs::write(wal_path(&path), wal)?;
+        }
+
+        let pager = Pager::open(&path).with_context(|| format!("{name}: open"))?;
+        ensure!(pager.horizon()?.header.wal_required, "{name}: horizon");
+        drop(pager);
+        ensure_flag_on_disk(&path).with_context(|| name)?;
+        if wal_required {
+            ensure!(fs::read(&path)? == db, "{name}: the file changed");
+        }
+
+        let mut pager = Pager::open(&path)?;
+        let id = put_page(&mut pager, 7)?;
+        drop(pager);
+        ensure_flag_on_disk(&path).with_context(|| name)?;
+        let pager = Pager::open(&path)?;
+        let mut page = vec![0u8; PAGE_SIZE];
+        pager.read_page(id, &mut page)?;
+        ensure!(page.last() == Some(&7), "{name}: the commit was lost");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unfinished_creation_requires_its_wal_once_opened() -> Result<()> {
+    for wal in [None, Some(empty_wal()?)] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("c.db");
+        fs::write(&path, new_page_zero(false)?)?;
+        if let Some(wal) = &wal {
+            fs::write(wal_path(&path), wal)?;
+        }
+        drop(Pager::open(&path)?);
+
+        fs::remove_file(wal_path(&path))?;
+        let db = fs::read(&path)?;
+        let result = Pager::open(&path);
+        ensure!(
+            matches!(result, Err(PagerError::MissingWal { .. })),
+            "got {:?}",
+            result.err()
+        );
+        ensure!(fs::read(&path)? == db, "the database file changed");
+        ensure!(!wal_path(&path).exists(), "a WAL was created");
+    }
+    Ok(())
+}
+
+/// Every kind of change to the file header, committed to `pager`.
+fn change_header(pager: &mut Pager) -> Result<()> {
+    let first = put_page(pager, 1)?;
+    let second = put_page(pager, 2)?;
+    pager.free_page(first)?;
+    pager.set_catalog_root(Some(second))?;
+    pager.atomic(|p| -> Result<()> {
+        put_page(p, 3)?;
+        put_page(p, 4)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn the_wal_required_flag_survives_changes_checkpoints_and_recovery() -> Result<()> {
+    let (_dir, path) = temp_db()?;
+    let mut pager = new_pager(&path)?;
+    pager.set_checkpoint_threshold(u64::MAX);
+    change_header(&mut pager)?;
+    pager.checkpoint()?;
+    drop(pager);
+    ensure_flag_on_disk(&path).context("after the checkpoint")?;
+
+    // A pinned snapshot defers the checkpoint of `drop`, so the commits stay
+    // in the WAL, as after a crash.
+    let mut pager = Pager::open(&path)?;
+    pager.set_checkpoint_threshold(u64::MAX);
+    let reader = pager.read_handle();
+    let snapshot = reader.snapshot()?;
+    change_header(&mut pager)?;
+    drop(pager);
+    drop((snapshot, reader));
+
+    // Every page 0 that recovery replays carries the flag. Without this check,
+    // `open` would set a lost flag again and hide it.
+    let wal = fs::read(wal_path(&path))?;
+    let mut headers = 0usize;
+    for record in LogReader::new(&wal)? {
+        for (_, image) in record.pages().filter(|(id, _)| *id == PageId::HEADER) {
+            ensure!(flagged(image), "a page 0 image lost the flag");
+            headers = headers.saturating_add(1);
+        }
+    }
+    ensure!(headers > 0, "no page 0 image in the WAL");
+
+    let pager = Pager::open(&path)?;
+    ensure!(pager.recovery_report().records > 0, "nothing was recovered");
+    ensure!(pager.horizon()?.header.wal_required);
+    drop(pager);
+    ensure_flag_on_disk(&path).context("after recovery")?;
+    drop(Pager::open(&path)?);
+    ensure_flag_on_disk(&path).context("after reopening")
+}
+
+#[test]
+fn a_lost_wal_is_refused_until_it_is_recreated() -> Result<()> {
+    let fx = Fixture::build()?;
+    for k in 0..=fx.n() {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("r.db");
+        ensure_refused_alone(&path, fx.db(k)?).with_context(|| format!("state {k}"))?;
+
+        Pager::recreate_wal(&path).with_context(|| format!("state {k}: recreate"))?;
+        ensure!(fs::read(&path)? == fx.db(k)?, "state {k}: recreate wrote");
+        fx.check_open(&path, k, RecoveryReport::default())
+            .with_context(|| format!("state {k}"))?;
+    }
+    Ok(())
+}
+
+/// The databases a checkpoint or a recovery can leave while it copies record
+/// `k`: every subset of its images, and each of its pages torn.
+fn partial_backfills(fx: &Fixture, k: usize) -> Result<Vec<Vec<u8>>> {
+    let count = fx.images_of(k)?.len();
+    ensure!(count <= 10, "record {k} has {count} images");
+    let masks = 1u32.checked_shl(u32::try_from(count)?).context("shift")?;
+    let mut out = (0..masks)
+        .map(|mask| partial_apply(fx, k, mask))
+        .collect::<Result<Vec<_>>>()?;
+    let before = fx.db(k.checked_sub(1).context("k")?)?;
+    for (id, new) in fx.images_of(k)? {
+        let old = page_at(before, *id)?;
+        for (new_first, point) in tear_cases() {
+            if let Some(tear) = torn(&old, new, new_first, point)? {
+                let mut db = before.to_vec();
+                overlay(&mut db, *id, &tear)?;
+                out.push(db);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn a_lost_wal_during_a_backfill_is_refused() -> Result<()> {
+    let fx = Fixture::build()?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("r.db");
+    let (mut recreated, mut refused) = (0usize, 0usize);
+    for k in 1..=fx.n() {
+        for (case, db) in partial_backfills(&fx, k)?.iter().enumerate() {
+            ensure_refused_alone(&path, db).with_context(|| format!("record {k}, case {case}"))?;
+
+            // The contents of a recreated database are not defined here: it
+            // can mix old and new pages (ADR 0023, "Consequences").
+            match Pager::recreate_wal(&path) {
+                Ok(()) => {
+                    fs::remove_file(wal_path(&path))?;
+                    recreated = recreated.saturating_add(1);
+                }
+                Err(
+                    PagerError::FileSizeMismatch { .. }
+                    | PagerError::Corrupted {
+                        page: PageId::HEADER,
+                        ..
+                    },
+                ) => {
+                    ensure!(!wal_path(&path).exists(), "record {k}, case {case}: WAL");
+                    refused = refused.saturating_add(1);
+                }
+                Err(e) => bail!("record {k}, case {case}: {e:?}"),
+            }
+            ensure!(fs::read(&path)? == *db, "record {k}, case {case}: changed");
+        }
+    }
+    ensure!(
+        recreated > 0 && refused > 0,
+        "{recreated} recreated, {refused} refused"
+    );
+    Ok(())
 }

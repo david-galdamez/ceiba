@@ -199,9 +199,10 @@ all tests on Linux and macOS on every push, and on Windows on pull requests to
 `main` (ADR 0021, ADR 0022).
 
 - **Durability on Windows.** Durability after a power cut is not proven on
-  Windows. Ceiba does not fsync the directory there, so a power cut can lose the
-  name of a new WAL file (ADR 0021). No power-cut tests run on real or virtual
-  hardware.
+  Windows. Ceiba does not fsync the directory there, so a power cut can still
+  lose the name of a new WAL file (ADR 0021). Ceiba reports that loss when it
+  opens the database, and does not lose the commits silently (ADR 0023). No
+  power-cut tests run on real or virtual hardware.
 - **Other programs on Windows.** The lock on the database file is mandatory
   there. Other programs, backup tools included, cannot read the database file
   while it is open.
@@ -272,7 +273,7 @@ the Rust version. rustup installs it on first use.
 
 ```bash
 cargo build
-cargo run --bin ceiba-repl -- [path]   # starts the test REPL (default file: repl.db)
+cargo run --bin ceiba-repl -- [path] [--recreate-wal]   # starts the test REPL (default file: repl.db)
 ```
 
 REPL commands. Data is stored in a database file (`repl.db` by default, or the
@@ -383,8 +384,17 @@ the WAL. `checkpoint` writes the logged operations into the
 database file and empties the WAL; it prints `OK wal_bytes=X->Y`. A clean `exit`
 checkpoints too. If the REPL is killed, the next start replays the WAL and
 prints `recovered N operations (M pages) from <path>-wal`. Keep the `-wal` file
-next to its database: deleting it loses the operations not yet checkpointed, and
-the REPL refuses a `-wal` file whose database is missing.
+next to its database: deleting it loses the operations not yet checkpointed. A
+database without its `-wal` is refused, so copy both files together. The REPL
+also refuses a `-wal` file whose database is missing.
+
+`--recreate-wal` opens a database whose `-wal` was lost. It makes an empty WAL,
+then opens the database. The commits that were only in the lost WAL are gone.
+It fails if the WAL exists or if the database does not exist. Run `verify`
+after it. It can also refuse: if the WAL was lost in the middle of a checkpoint
+and page 0 is damaged or does not match the file length, the database cannot be
+opened with Ceiba's tools. If `--recreate-wal` itself is interrupted, it can
+leave an incomplete `-wal`. Delete that file before you try again.
 
 `stats` prints the buffer pool counters since the REPL opened the file:
 `OK hits=N misses=N evictions=N write_backs=N`.
@@ -422,10 +432,12 @@ cargo run --bin ceiba-client -- --connect 127.0.0.1:7878
 ```
 
 `ceiba-server` creates the file when it does not exist. Its options are `--db`
-(default `ceiba.db`), `--listen` (default `127.0.0.1:7878`) and
-`--max-connections` (default 128). `ceiba-client --connect` defaults to
+(default `ceiba.db`), `--listen` (default `127.0.0.1:7878`),
+`--max-connections` (default 128) and `--recreate-wal`. `--recreate-wal` works
+as in the REPL: see `--recreate-wal` under
+[Getting started](#getting-started). `ceiba-client --connect` defaults to
 `127.0.0.1:7878`. The REPL is still there, as a test tool:
-`cargo run --bin ceiba-repl -- [path]`.
+`cargo run --bin ceiba-repl -- [path] [--recreate-wal]`.
 
 **Security.** There is no authentication and no TLS. Anyone who can reach the
 port can read, write and drop data. The server listens on `127.0.0.1` by

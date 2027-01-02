@@ -17,7 +17,10 @@ use ceiba::query::{
 use ceiba::storage::{
     btree::error::BTreeError,
     engine::{Direction, EngineCursor},
-    pager::{disk::PagerOptions, error::PagerError},
+    pager::{
+        disk::{Pager, PagerOptions},
+        error::PagerError,
+    },
     wal::{log::wal_path, recovery::RecoveryReport},
 };
 
@@ -44,6 +47,16 @@ pub enum ReplError {
     InUse(PathBuf),
     #[error("found {wal} without {db}: remove it to start a new database", wal = .wal.display(), db = .db.display())]
     StaleWal { db: PathBuf, wal: PathBuf },
+    #[error(
+        "cannot open {db}: {error}. Restore that file, or start with --recreate-wal to open \
+         without it, which accepts losing the commits that were only in the WAL",
+        db = .db.display()
+    )]
+    MissingWal { db: PathBuf, error: PagerError },
+    #[error("no database at {}: --recreate-wal does not create one", .0.display())]
+    NoDatabase(PathBuf),
+    #[error("{} already exists: start without --recreate-wal", .0.display())]
+    WalExists(PathBuf),
 }
 
 impl From<CliError> for ReplError {
@@ -86,6 +99,20 @@ const fn is_doomed(error: &ReplError) -> bool {
     }
 }
 
+/// Makes a new empty WAL for the database at `path` (`--recreate-wal`).
+fn recreate_wal(path: &Path) -> ReplResult<()> {
+    Pager::recreate_wal(path).map_err(|e| match e {
+        PagerError::Locked => ReplError::InUse(path.to_path_buf()),
+        PagerError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ReplError::NoDatabase(path.to_path_buf())
+        }
+        PagerError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            ReplError::WalExists(wal_path(path))
+        }
+        e => e.into(),
+    })
+}
+
 /// Opens the database at `path`, creating it if it does not exist.
 fn open_or_create(path: &Path) -> ReplResult<Database> {
     open_or_create_inner(path).map_err(|e| match e {
@@ -106,6 +133,12 @@ fn open_or_create_inner(path: &Path) -> ReplResult<Database> {
                 });
             }
             Ok(Database::create(path, PagerOptions::default())?)
+        }
+        Err(CatalogError::Pager(error @ PagerError::MissingWal { .. })) => {
+            Err(ReplError::MissingWal {
+                db: path.to_path_buf(),
+                error,
+            })
         }
         Err(e) => Err(e.into()),
     }
@@ -128,14 +161,24 @@ fn recovery_message(report: RecoveryReport, wal: &Path) -> Option<String> {
 }
 
 /// Opens or creates the database at `path` and runs the REPL until `exit`
-/// or the end of input.
+/// or the end of input. With `recreate` it first makes a new empty WAL for a
+/// database that lost it ([`Pager::recreate_wal`]) and prints a warning.
 ///
 /// # Errors
 ///
 /// Returns an error if the file cannot be opened or created (a file written
 /// before Phase 6 is refused with [`CatalogError::NoCatalog`]), or if stdin or
 /// stdout fails. Errors of a single command are printed and the REPL goes on.
-pub fn run(path: &Path) -> ReplResult<()> {
+pub fn run(path: &Path, recreate: bool) -> ReplResult<()> {
+    if recreate {
+        recreate_wal(path)?;
+        writeln!(
+            std::io::stdout(),
+            "warning: made a new empty WAL at {}: commits may be lost, run `verify` to check \
+             the database",
+            wal_path(path).display()
+        )?;
+    }
     let mut db = open_or_create(path)?;
     if let Some(message) = recovery_message(db.engine().pager().recovery_report(), &wal_path(path))
     {

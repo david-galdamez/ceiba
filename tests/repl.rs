@@ -497,3 +497,86 @@ fn second_repl_reports_database_in_use() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// Runs the REPL with `args` and no input, and returns what it wrote to stderr.
+/// It must fail.
+fn run_repl_failing(args: &[&std::ffi::OsStr]) -> anyhow::Result<String> {
+    let output = Command::new(env!("CARGO_BIN_EXE_ceiba-repl"))
+        .args(args)
+        .stdin(Stdio::null())
+        .output()?;
+    anyhow::ensure!(!output.status.success(), "repl should fail");
+    anyhow::ensure!(output.stdout.is_empty(), "unexpected stdout: {output:?}");
+    Ok(String::from_utf8(output.stderr)?)
+}
+
+#[test]
+fn missing_wal_names_the_flag_and_creates_nothing() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    run_repl(&db, "create-model m\nexit\n")?;
+    let wal = ceiba::storage::wal::log::wal_path(&db);
+    std::fs::remove_file(&wal)?;
+
+    let err = run_repl_failing(&[db.as_os_str()])?;
+    anyhow::ensure!(
+        err.contains("is missing") && err.contains("--recreate-wal") && err.contains("losing"),
+        "unexpected stderr: {err:?}"
+    );
+    anyhow::ensure!(!wal.exists(), "a WAL was created");
+    Ok(())
+}
+
+#[test]
+fn recreate_wal_opens_the_checkpointed_data() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    // A clean exit checkpoints, so the document is in the database file.
+    run_repl(&db, "create-model m\ninsert m {\"a\":1}\nexit\n")?;
+    std::fs::remove_file(ceiba::storage::wal::log::wal_path(&db))?;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ceiba-repl"))
+        .arg("--recreate-wal")
+        .arg(&db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("no stdin"))?
+        .write_all(b"verify\nscan m\n")?;
+    let output = child.wait_with_output()?;
+    anyhow::ensure!(output.status.success(), "repl failed: {output:?}");
+    let out = String::from_utf8(output.stdout)?;
+    anyhow::ensure!(
+        out.starts_with("warning: made a new empty WAL") && out.contains("commits may be lost"),
+        "no warning: {out:?}"
+    );
+    anyhow::ensure!(out.contains("$ OK height="), "verify failed: {out:?}");
+    anyhow::ensure!(out.contains("\"a\":1"), "missing document: {out:?}");
+    Ok(())
+}
+
+#[test]
+fn recreate_wal_refuses_an_existing_wal() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    run_repl(&db, "create-model m\nexit\n")?;
+    let err = run_repl_failing(&[db.as_os_str(), "--recreate-wal".as_ref()])?;
+    anyhow::ensure!(
+        err.contains("already exists: start without --recreate-wal"),
+        "unexpected stderr: {err:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn recreate_wal_does_not_create_a_database() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    let err = run_repl_failing(&[db.as_os_str(), "--recreate-wal".as_ref()])?;
+    anyhow::ensure!(err.contains("no database at"), "unexpected stderr: {err:?}");
+    anyhow::ensure!(std::fs::read_dir(dir.path())?.next().is_none());
+    Ok(())
+}

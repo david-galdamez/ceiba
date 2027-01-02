@@ -1,13 +1,13 @@
-//! Database file header: magic number, format version, page size, and the
-//! catalog root.
+//! Database file header: magic number, format version, flags, page size, and
+//! the catalog root.
 //!
-//! Stored in page 0, after the common page header (ADR 0003):
+//! Stored in page 0, after the common page header (ADR 0003, ADR 0023):
 //!
 //! | Offset | Size | Field                                                       |
 //! |--------|------|-------------------------------------------------------------|
 //! | 16     | 8    | magic: `CEIBADB\0`                                          |
 //! | 24     | 2    | `format_version`: u16                                       |
-//! | 26     | 2    | reserved                                                    |
+//! | 26     | 2    | `flags`: u16, bit 0 = `WAL_REQUIRED`, other bits are 0      |
 //! | 28     | 4    | `page_size`: u32                                            |
 //! | 32     | 4    | `page_count`: u32, >= 1, includes page 0                    |
 //! | 36     | 4    | `freelist_head`: u32, 0 = empty, otherwise < `page_count`    |
@@ -25,17 +25,21 @@ use crate::storage::pager::{
 /// Identifies a database file of this engine: ASCII `CEIBADB` and a zero byte.
 pub const MAGIC: [u8; 8] = *b"CEIBADB\0";
 /// On-disk format version written by this build. Any layout change bumps it.
-pub const FORMAT_VERSION: u16 = 2;
+pub const FORMAT_VERSION: u16 = 3;
 /// First byte after the file header fields. `decode` needs at least this many bytes.
 pub const FILE_HEADER_END: usize = 48;
 
 const OFF_MAGIC: usize = 16;
 const OFF_VERSION: usize = 24;
+const OFF_FLAGS: usize = 26;
 const OFF_PAGE_SIZE: usize = 28;
 const OFF_PAGE_COUNT: usize = 32;
 const OFF_FREELIST_HEAD: usize = 36;
 const OFF_FREELIST_COUNT: usize = 40;
 const OFF_CATALOG_ROOT: usize = 44;
+
+/// Flag bit 0: the database cannot be opened without its WAL (ADR 0023).
+const FLAG_WAL_REQUIRED: u16 = 1;
 
 /// Contents of the database file header (page 0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,10 +55,14 @@ pub struct FileHeader {
     /// Root page of the catalog tree, or `None` if the database has no catalog
     /// yet (ADR 0005).
     pub catalog_root: Option<PageId>,
+    /// Whether the database needs its WAL to be opened: the `WAL_REQUIRED`
+    /// flag (ADR 0023). It is set once the WAL of a new database exists.
+    pub wal_required: bool,
 }
 
 impl FileHeader {
     /// Returns the header of a new database: only page 0 and an empty free list.
+    /// `wal_required` is false, because the WAL does not exist yet.
     #[must_use]
     pub const fn new(page_size: PageSize) -> Self {
         Self {
@@ -63,6 +71,7 @@ impl FileHeader {
             freelist_head: None,
             freelist_count: 0,
             catalog_root: None,
+            wal_required: false,
         }
     }
 
@@ -93,6 +102,12 @@ impl FileHeader {
         set_page_type(buffer, PageType::FileHeader)?;
         write_bytes(buffer, OFF_MAGIC, &MAGIC)?;
         write_u16(buffer, OFF_VERSION, FORMAT_VERSION)?;
+        let flags = if self.wal_required {
+            FLAG_WAL_REQUIRED
+        } else {
+            0
+        };
+        write_u16(buffer, OFF_FLAGS, flags)?;
         write_u32(buffer, OFF_PAGE_SIZE, self.page_size.get())?;
         write_u32(buffer, OFF_PAGE_COUNT, self.page_count)?;
         write_u32(
@@ -122,32 +137,24 @@ impl FileHeader {
     /// 4. [`PageError::InvalidPageSize`] if the page size is not valid (ADR 0001).
     /// 5. [`PageError::UnknownPageType`] or [`PageError::UnexpectedPageType`] if
     ///    page 0 is not a file header page.
-    /// 6. [`PageError::CorruptHeader`] if the page count and free list fields
-    ///    contradict each other, or if `catalog_root` is past the end of the file.
+    /// 6. [`PageError::CorruptHeader`] if an unknown flag bit is set, if the
+    ///    page count and free list fields contradict each other, or if
+    ///    `catalog_root` is past the end of the file.
     pub fn decode(buffer: &[u8]) -> Result<Self, PageError> {
         let buffer = slice(buffer, 0, FILE_HEADER_END)?;
 
-        let magic = slice(buffer, OFF_MAGIC, MAGIC.len())?;
-        if magic != MAGIC {
-            return Err(PageError::BadMagic {
-                found: <[u8; MAGIC.len()]>::try_from(magic).map_err(|_| {
-                    PageError::OutOfBounds {
-                        len: MAGIC.len(),
-                        offset: OFF_MAGIC,
-                        buf_len: buffer.len(),
-                    }
-                })?,
-            });
-        }
-
-        let version = read_u16(buffer, OFF_VERSION)?;
-        if version != FORMAT_VERSION {
-            return Err(PageError::UnsupportedVersion { version });
-        }
+        check_magic_and_version(buffer)?;
 
         let file_header_page_size = read_u32(buffer, OFF_PAGE_SIZE)?;
         let page_size = PageSize::new(file_header_page_size)?;
         expect_page_type(buffer, PageType::FileHeader)?;
+        let flags = read_u16(buffer, OFF_FLAGS)?;
+        if flags & !FLAG_WAL_REQUIRED != 0 {
+            return Err(PageError::CorruptHeader {
+                reason: "unknown flag bit is set",
+            });
+        }
+        let wal_required = flags & FLAG_WAL_REQUIRED != 0;
         let page_count = read_u32(buffer, OFF_PAGE_COUNT)?;
 
         let file_header_free_list_head = read_u32(buffer, OFF_FREELIST_HEAD)?;
@@ -199,6 +206,38 @@ impl FileHeader {
             freelist_head,
             freelist_count,
             catalog_root,
+            wal_required,
         })
     }
+}
+
+/// Checks the magic number, then the format version, of the header prefix in
+/// `buffer`. These are checks 2 and 3 of [`FileHeader::decode`].
+///
+/// Neither field ever changes in a file once it is written, so a torn write of
+/// page 0 cannot damage them: a matching magic with another version means a
+/// file from another format, not a damaged one.
+///
+/// # Errors
+///
+/// [`PageError::OutOfBounds`] if `buffer` is too short, [`PageError::BadMagic`],
+/// or [`PageError::UnsupportedVersion`].
+pub(super) fn check_magic_and_version(buffer: &[u8]) -> Result<(), PageError> {
+    let magic = slice(buffer, OFF_MAGIC, MAGIC.len())?;
+    if magic != MAGIC {
+        return Err(PageError::BadMagic {
+            found: <[u8; MAGIC.len()]>::try_from(magic).map_err(|_| PageError::OutOfBounds {
+                len: MAGIC.len(),
+                offset: OFF_MAGIC,
+                buf_len: buffer.len(),
+            })?,
+        });
+    }
+
+    let version = read_u16(buffer, OFF_VERSION)?;
+    if version != FORMAT_VERSION {
+        return Err(PageError::UnsupportedVersion { version });
+    }
+
+    Ok(())
 }

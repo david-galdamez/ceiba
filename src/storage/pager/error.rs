@@ -1,5 +1,7 @@
 //! Typed errors for the pager.
 
+use std::path::PathBuf;
+
 use crate::storage::{
     pager::{page::PageType, types::PageId},
     wal::error::WalError,
@@ -92,6 +94,14 @@ pub enum PagerError {
     /// Nothing was changed: the WAL was not opened and recovery did not run.
     #[error("The database is in use by another process or handle")]
     Locked,
+    /// The database requires its WAL (ADR 0023) and the file is not there, so
+    /// commits that had not reached the database file may be lost. Nothing was
+    /// created or changed. Field `wal` is the path where the WAL was expected.
+    #[error(
+        "The write-ahead log {} is missing: committed changes may be lost",
+        .wal.display()
+    )]
+    MissingWal { wal: PathBuf },
     /// An operating-system I/O error.
     #[error("Io error: {0}")]
     Io(#[from] std::io::Error),
