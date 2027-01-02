@@ -1,6 +1,6 @@
 # Phase 14: documentation
 
-Status: in progress. Steps 0 to 2 are done. Steps 3 to 14 are pending.
+Status: in progress. Steps 0 to 3 are done. Steps 4 to 14 are pending.
 Steps 0 to 8 go in the first pull request to `develop`. Steps 9 to 14 go in the
 second.
 
@@ -120,29 +120,48 @@ The repo admits its section names were cited from memory (ADR 0019, amendment
 
 Five automatic checks, with no new dependencies:
 
-1. **Transcript test** (`tests/docs.rs`). Blocks fenced as `ceiba` run through
-   `ceiba-repl` on a temporary database, in order. The output must match.
-   - Reuse the approach of `tests/client_bin.rs`, with `<uuid>` normalisation.
-     In a command, `<uuid>` means the last id printed.
-   - Wait 2 ms between inserts. Ids in the same millisecond are not ordered.
+1. **Transcript test** (`tests/docs.rs`). Blocks fenced as `ceiba` are real
+   `ceiba-repl` sessions. Rules for writers:
+   - A line that starts with `$ ` is a command. The lines after it, up to the
+     next `$ ` or the end of the block, are its exact output, blank lines
+     included. A block starts with a command and is closed.
+   - All the blocks of one file run in order, in one process, on one new
+     database. A later block sees the data and the open transaction of the
+     earlier ones.
+   - Write every id in the output as `<uuid>`. In a command, `<uuid>` means the
+     last id printed, by any command.
+   - Only stdout is shown. A command that writes to stderr fails the test: a
+     syntax error such as an unknown command or a missing argument, so it
+     cannot be shown in a `ceiba` block. Use a `text` block.
+   - `exit` is optional and must be the last command of the file. A file that
+     ends inside a transaction must end with `exit`, followed by
+     `transaction aborted`.
+   - The output must be the same on every run and platform: no file paths, and
+     take care with the counters of `stats` and `checkpoint`.
 2. **Reference test.**
    - Every clap subcommand appears in `reference.md`, and the reverse. This
      goes in `src/cli/tests.rs`, because `Cmd` is private.
    - Every `--flag` in each binary's `--help` appears in `reference.md`.
    - Public limits match their constants. Private ones (1024 frames, the 4 MiB
      WAL threshold) are not checked; the reference names them.
-   - `ErrorCode::ALL` (with `retryable`) and the opcodes match the wire guide.
-3. **Link test.** Relative links and anchors in all tracked markdown. External
-   URLs are not checked, because that makes CI flaky.
+   - `ErrorCode::ALL` (number, name, `retryable`) and the opcodes match the
+     tables of the wire guide, both ways (`tests/docs.rs`, done in step 3). The
+     opcodes are read from the source text of `src/protocol/`. The other tables
+     and the prose of that guide are not checked.
+3. **Link test** (`tests/docs.rs`). Relative links and anchors in every markdown
+   file outside `target/` and hidden directories. External URLs are not
+   checked, because that makes CI flaky. Anchors are checked in markdown
+   targets only, and only `#` headings make anchors.
 4. **Library guide as doctests.** `src/lib.rs` includes
    `rust-library.md` with `#[cfg(doctest)] #[doc = include_str!(...)]`.
    `cargo test` runs them.
 5. **`cargo doc --no-deps --lib`** with `RUSTDOCFLAGS="-D warnings"`, on Linux
    only, in CI.
 
-Cost: items 1 to 4 add seconds to `cargo test`. Item 5 takes about 14 seconds
-for a clean doc build of the crate and its dependencies (a local measure from
-step 2, on 12 cores; not a CI time). Push runs take about 4 to 5 minutes today.
+Cost: items 1 to 4 add seconds to `cargo test` (`tests/docs.rs` takes less than
+one today). Item 5 takes 3 seconds in CI, where clippy already checked the
+dependencies, and about 14 seconds from nothing on a 12-core machine. Push runs
+take about 4 to 5 minutes today.
 
 Rule for AGENTS.md: a change to a command, option, limit, error code or
 documented behaviour updates its source document in the same commit. Tests
@@ -179,7 +198,7 @@ It is not committed.
 | 0 | This file. The README row 14 links to it. | Review | Haiku | Done |
 | 1 | Fix findings 1 to 9 in place. Add a dated correction to ADR 0009. | Each fix cites the code in the review guide | Haiku; Sonnet checks | Done |
 | 2 | Fix finding 10 and the 24 rustdoc problems. Add `cargo doc` to CI. | `cargo doc` with warnings denied is clean. The CI time is noted. | Sonnet | Done |
-| 3 | `tests/docs.rs`: the link test and the transcript runner. Error code and opcode checks. | Break one link and one transcript output by hand. Both must fail. | Sonnet | Pending |
+| 3 | `tests/docs.rs`: the link test and the transcript runner. Error code and opcode checks. | Break one link and one transcript output by hand. Both must fail. | Sonnet | Done |
 | 4 | `docs/guides/getting-started.md` | Transcript test | Haiku | Pending |
 | 5 | `docs/guides/data-and-queries.md`. Remove the moved README text. | Transcript test | Haiku | Pending |
 | 6 | `docs/guides/reference.md` and its tests. Remove the moved README text. | Reference test | Sonnet (tests); Haiku (text) | Pending |
